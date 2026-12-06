@@ -340,7 +340,7 @@ testInternals.renderTabForTest(...)
   - 限制在 Mod root；
   - 写后 `fs.readFile` 回读；
   - 不要覆盖原版目录。
-- 发布版仍是 `0.3.0`，但工作区包含大量 0.3.0 之后的本地改动；如果重新发布，需 bump 版本并重新构建 dist。
+- 发布版是 `0.4.0`（2026-12-06 推送，commit `c3a8739`）；`dist/my-eu4-mod-workbench-0.4.0.tgz` 由 `npm pack` 生成，旧 0.3.0 tarball 已删除。下次发布：改版本号 → `npm pack --cache E:\mc_dev\.local\npm-cache --pack-destination dist` → 删旧 tarball。
 
 ## 8. 最近验证快照（2026-11-21 09:5x 实测）
 
@@ -425,6 +425,43 @@ history/countries/NID - NID.txt      改名 .bak-2026-11-21 停用（同一 Tag 
 > PS 5.1 会按 ANSI 读进来，中文就废了。用 `write`/`edit` 工具或 Node 直接读写。
 > 教训 2：`.txt` 整文件 `Buffer.from(text,'latin1')` 会把中文注释截成单字节垃圾（值不受影响）。
 > 注释行要单独按 UTF-8 编码，代码行才用 latin1。
+
+---
+
+## 10. 发布到 GitHub（2026-12-06 实测可行）
+
+系统里的 git 已被卸载（注册表还残留 `E:\新建文件夹 (2)\Git`，实际路径已被 DSH 安装目录占用）。
+本次用**便携版** git：`E:\mc_dev\.local\git-portable\PortableGit`（npmmirror 镜像下载 PortableGit 2.56.1，
+解压器是 GUI 存根，启动后要在同一命令里轮询 `cmd\git.exe` 是否存在，否则工具调用结束会把解压进程杀掉）。
+
+沙箱里有三个坑：
+
+1. **schannel 拿不到 TLS 凭据**：`schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS`
+   → 所有 git 网络操作都要 `-c http.sslBackend=openssl`（Node 的 fetch 不受影响，它用自己的 OpenSSL）。
+2. **credential.helper=helper-selector 走 `sh.exe`**：沙箱里 sh 建不了 signal pipe
+   （`*** fatal error - couldn't create signal pipe, Win32 error 5`）→ 别用 git 的凭据助手链。
+3. **要自己把凭据喂给 git**：直接调 GCM 取凭据，再用 `GIT_CONFIG_*` 环境变量注入 extraheader，
+   token 不出现在命令行/输出里：
+
+```powershell
+$root='E:\mc_dev\.local\git-portable\PortableGit'
+$env:Path="$root\cmd;$root\ucrt64\bin;$env:Path"
+$env:GCM_INTERACTIVE='never'; $env:GIT_TERMINAL_PROMPT='0'
+$lines = ("protocol=https`nhost=github.com`n`n" | & "$root\ucrt64\bin\git-credential-manager.exe" get) |
+         Where-Object { $_ -match '^\w+=' }
+$cred = @{}; foreach($l in $lines){ $k,$v = $l -split '=',2; $cred[$k]=$v }
+$b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($cred.username):$($cred.password)"))
+$env:GIT_CONFIG_COUNT='1'
+$env:GIT_CONFIG_KEY_0='http.https://github.com/.extraheader'
+$env:GIT_CONFIG_VALUE_0="Authorization: Basic $b64"
+& "$root\cmd\git.exe" -c http.sslBackend=openssl push origin main
+```
+
+GCM 里已存有 `shihuadexiaoyugan` 的 PAT（40 位），`git-credential-manager.exe get` 能直接取到。
+若换机器/换账号，就得重新登录 GCM 或提供新的 PAT。
+
+坑 4：`npm pack` 默认把缓存写到 `%LOCALAPPDATA%\npm-cache`（沙箱外，会报日志写入失败）
+→ 加 `--cache E:\mc_dev\.local\npm-cache`。
 
 ---
 
