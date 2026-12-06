@@ -4,3 +4,5 @@ node_modules/
 Thumbs.db
 .idea/
 .vscode/
+# local editor backups (client.js.bak_validate, foo.txt.bak-2026-11-21 …)
+*.bak*

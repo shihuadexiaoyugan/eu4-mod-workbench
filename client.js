@@ -6,6 +6,36 @@ window.__ModuleLoader__.load({
     const { useState, useEffect, useRef, useMemo, useCallback } = React;
     /** Explicit output budget for every Agent handoff (UI-side contract). */
     const AI_MAX_TOKENS = 1000;
+    const MISSION_GRID_SIZE = 100;
+    const snapMissionCoordinate = (value) => Math.round(Number(value || 0) / MISSION_GRID_SIZE) * MISSION_GRID_SIZE;
+    const missionPositionOf = (node) => ({
+      x: Math.round(Number(node?.x) || 0),
+      y: Math.round(Number(node?.y) || 0),
+    });
+    function stripSourceTags(value) {
+      if (Array.isArray(value)) return value.map(stripSourceTags);
+      if (!value || typeof value !== 'object') return value;
+      const out = {};
+      for (const [key, item] of Object.entries(value)) {
+        if (key === 'source') continue;
+        out[key] = stripSourceTags(item);
+      }
+      return out;
+    }
+    const missionNodePayload = (n) => stripSourceTags({
+      id: n.id,
+      data: { title: n.title || n.id, position: missionPositionOf(n) },
+      slot: n.icon || '',
+      name: n.title || n.id,
+      description: n.desc || '',
+      required: n.required || [],
+      conditions: conditionPayloads(n.conditions || []),
+      condition_tree: conditionTree(n.conditions || []),
+      rewards: n.rewards || [],
+      isNew: n.isNew === true,
+      generic: n.generic === true,
+      position: missionPositionOf(n),
+    });
 
     /** Numeric conversion between player-facing units and EU4 native values. */
     function valueTypeOf(options, code, fallback = 'percentage') {
@@ -191,6 +221,7 @@ window.__ModuleLoader__.load({
       ['missions', 'tab.missions'],
       ['events', 'tab.events'],
       ['decisions', 'tab.decisions'],
+      ['bookmarks', 'tab.bookmarks'],
       ['diplomacy', 'tab.diplomacy'],
       ['gui', 'tab.gui'],
       ['mechanic', 'tab.mechanic'],
@@ -240,6 +271,7 @@ window.__ModuleLoader__.load({
       'ideas.reload': '重新读取文件',
       'ideas.tagHint': '输入 3 位 Tag；回车或离开输入框即读取该国的理念文件',
       'tab.decisions': '决议',
+      'tab.bookmarks': '剧本',
       'tab.diplomacy': '外交关系',
       'dip.title': '开局外交关系',
       'dip.hint': '配置 1437 年剧本开局的外交状态；所有关系写入 Mod 文件，不改原版。',
@@ -378,10 +410,43 @@ window.__ModuleLoader__.load({
       return [value, update, { reset }];
     }
 
+    const WORKSPACE_KEY = 'eu4w.workspace.v1';
+    const EMERGENCY_KEY = 'eu4w.workspace.emergency.v1';
+    const withUtf8Bom = (text) => '\uFEFF' + String(text ?? '');
+    function writeWorkspace(snapshot, emergency = false) {
+      try {
+        if (typeof localStorage === 'undefined') return false;
+        localStorage.setItem(emergency ? EMERGENCY_KEY : WORKSPACE_KEY, JSON.stringify(snapshot));
+        return true;
+      } catch { return false; }
+    }
+    function readWorkspace(key = WORKSPACE_KEY) {
+      try {
+        if (typeof localStorage === 'undefined') return null;
+        const raw = localStorage.getItem(key);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+      } catch { return null; }
+    }
+    function clearWorkspace() {
+      try {
+        if (typeof localStorage === 'undefined') return;
+        localStorage.removeItem(WORKSPACE_KEY);
+        localStorage.removeItem(EMERGENCY_KEY);
+      } catch { /* ignore */ }
+    }
+
     /* Header clipboard: the form of the visible tab, in memory only. */
     const ClipboardContext = React.createContext({ register: () => () => {} });
     /** Bumped by the header refresh button; panels re-read their file on change. */
     const RefreshContext = React.createContext(0);
+    /** UI-only view filter: vanilla data stays loaded, only rendering is filtered. */
+    const VanillaIsolationContext = React.createContext(false);
+    const useVanillaIsolation = () => React.useContext(VanillaIsolationContext);
+    /** Overhaul mode: only the batch generator may consume it. */
+    const OverhaulContext = React.createContext(false);
+    const useOverhaulMode = () => React.useContext(OverhaulContext);
     /**
      * Which form-memory keys belong to which tab. The header refresh clears
      * them so a stale form can never shadow freshly written files.
@@ -391,8 +456,9 @@ window.__ModuleLoader__.load({
       country: ['countryForm'],
       ideas: ['ideaForm.traditions', 'ideaForm.ambition', 'ideaForm.ideas', 'ideaForm.meta'],
       government: ['governmentReform', 'governmentTag'],
-      missions: ['missionForm.path', 'missionForm.nodes'],
-      events: ['eventForm', 'eventForm.isNew'],
+      missions: ['missionForm.path', 'missionForm.nodes', 'missionForm.canvas'],
+      events: ['eventForm', 'eventForm.isNew', 'eventForm.nodePositions'],
+      bookmarks: ['bookmarkForm'],
       diplomacy: ['diplomacyForm'],
       gui: ['guiForm'],
       mechanic: ['mechanicForm', 'mechanicForm.name'],
@@ -632,6 +698,16 @@ window.__ModuleLoader__.load({
         return { id: idea.id, name: idea.name || '', desc: idea.desc || '', modifiers };
       });
       return { traditions, ambition, ideas };
+    }
+    function normalizeIdeaId(tag, id, index) {
+      const upper = String(tag || '').trim().toUpperCase();
+      const wanted = upper + '_idea_' + (index + 1);
+      const current = String(id || '').trim();
+      if (/^[A-Za-z][A-Za-z0-9_]*$/.test(current)
+        && current.toLowerCase().startsWith(upper.toLowerCase() + '_idea_')) {
+        return current;
+      }
+      return wanted;
     }
     function provinceMatchScore(entry, tokens) {
       if (!tokens.length) return 5;
@@ -1274,6 +1350,79 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function filterOptionsByScope(options, scope) {
+      const list = options || [];
+      if (!scope) return list;
+      return list.filter((option) => {
+        const scopes = option.scopes || [];
+        if (!scopes.length) return true;
+        if (scopes.includes('both')) return true;
+        if (scope === 'both') return scopes.includes('country') || scopes.includes('province');
+        return scopes.includes(scope);
+      });
+    }
+    function useScopeFilteredOptions(options, scope) {
+      return useMemo(() => filterOptionsByScope(options, scope), [options, scope]);
+    }
+    const ScriptScopeContext = React.createContext('country');
+    const useScriptScope = () => React.useContext(ScriptScopeContext);
+
+    function conditionText(node, t) {
+      if (!node) return '';
+      const type = String(node.condition || node.type || '');
+      if (type === 'AND' || type === 'OR' || type === 'NOT') {
+        const children = (node.children || []).map((child) => conditionText(child, t)).filter(Boolean);
+        if (type === 'NOT') return '【不是】' + (children[0] || '…');
+        return children.join(type === 'AND' ? '，且 ' : '，或 ');
+      }
+      if (type === 'any_neighbor_province') return '拥有相邻省份 ' + (node.value || '…');
+      if (type === 'custom') return String(node.raw || node.value || '自定义脚本');
+      const label = t('trigger.' + type);
+      const name = label === 'trigger.' + type ? type : label;
+      return name + (node.value === undefined || node.value === '' ? '' : ' = ' + node.value);
+    }
+    function effectText(row, t) {
+      if (!row) return '';
+      if (row.effect === 'if') {
+        const limit = (row.params?.limit || []).map((node) => conditionText(node, t)).filter(Boolean).join('，且 ') || '无条件';
+        const then = (row.params?.then || []).map((node) => effectText(node, t)).filter(Boolean).join('；') || '无效果';
+        return '如果（' + limit + '）则（' + then + '）';
+      }
+      if (row.effect === 'custom') return String(row.raw || row.value || '自定义效果');
+      const label = t('effect.' + row.effect);
+      const name = label === 'effect.' + row.effect ? row.effect : label;
+      const value = row.params?.name || row.params?.id || row.value;
+      return name + (value === undefined || value === '' ? '' : ' = ' + value);
+    }
+    function LogicPreview({ conditions, effects }) {
+      const { t } = useLocale();
+      const conditionRows = (conditions || []).map((node) => conditionText(node, t)).filter(Boolean);
+      const effectRows = (effects || []).map((row) => effectText(row, t)).filter(Boolean);
+      if (!conditionRows.length && !effectRows.length) return null;
+      return h('div', { className: 'eu4w-logic-preview' },
+        conditionRows.length ? h('div', null, '条件：' + conditionRows.join('；')) : null,
+        effectRows.length ? h('div', null, '效果：' + effectRows.join('；')) : null,
+      );
+    }
+    function conditionTree(rows) {
+      const build = (node) => {
+        const type = String(node?.condition || node?.type || '');
+        if (type === 'AND' || type === 'OR') return { [type]: (node.children || []).map(build) };
+        if (type === 'NOT') return { NOT: build((node.children || [])[0] || {}) };
+        if (type === 'any_neighbor_province') {
+          const id = Number(node.value);
+          return { any_neighbor_province: { province_id: Number.isFinite(id) ? id : node.value } };
+        }
+        const raw = node?.value;
+        if (raw === '' || raw == null) return { [type]: true };
+        const numeric = Number(raw);
+        return { [type]: Number.isFinite(numeric) && String(raw).trim() !== '' ? numeric : raw };
+      };
+      const list = (Array.isArray(rows) ? rows : []).map(build);
+      if (!list.length) return {};
+      return list.length === 1 ? list[0] : { AND: list };
+    }
+
     function ConditionRows({ rows, onChange, depth = 0 }) {
       const { t } = useLocale();
       const list = rows || [];
@@ -1293,7 +1442,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Reward/effect builder plus the add_country_modifier stats editor. */
-    function EffectRows({ rows, onChange }) {
+    function EffectRows({ rows, onChange, conditionSource }) {
       const { t } = useLocale();
       const { effects = [], modifiers = [], modifierTree = [] } = useDictionary();
       const [modifierMsg, setModifierMsg] = useState({});
@@ -1303,6 +1452,11 @@ window.__ModuleLoader__.load({
       const modifierOptions = modifiers.length ? modifiers : [{ value: 'land_morale', keywords: 'land_morale' }];
       /** Full event id index for the `country_event` effect (server-cached). */
       const [eventCatalog, setEventCatalog] = useState([]);
+      const hideVanilla = useVanillaIsolation();
+      const visibleEventCatalog = useMemo(
+        () => (hideVanilla ? eventCatalog.filter((item) => item.source !== 'vanilla') : eventCatalog),
+        [eventCatalog, hideVanilla],
+      );
       useEffect(() => {
         let alive = true;
         api('/events/catalog')
@@ -1339,6 +1493,25 @@ window.__ModuleLoader__.load({
       }, [rows]);
       return h('div', { className: 'eu4w-col' },
         ...list.map((row, i) => {
+          if (row.effect === 'if') {
+            const params = row.params || {};
+            return h('div', { className: 'eu4w-logic', key: i },
+              h('div', { className: 'eu4w-row' },
+                h('b', null, 'IF 条件块'),
+                h('button', { className: 'eu4w-btn danger', onClick: () => onChange(list.filter((_, idx) => idx !== i)) }, t('common.delete')),
+              ),
+              h('div', { className: 'eu4w-muted' }, 'limit 条件（满足时执行）'),
+              h(ConditionRows, {
+                rows: params.limit || [],
+                onChange: (limit) => update(i, { params: { ...params, limit } }),
+              }),
+              h('div', { className: 'eu4w-muted' }, 'then 效果'),
+              h(EffectRows, {
+                rows: params.then || [],
+                onChange: (then) => update(i, { params: { ...params, then } }),
+              }),
+            );
+          }
           const isModifier = row.effect === 'add_country_modifier';
           const isCustom = row.effect === 'custom';
           const isEventEffect = ['country_event', 'province_event', 'news_event'].includes(row.effect);
@@ -1397,7 +1570,7 @@ window.__ModuleLoader__.load({
                     h(EventSelect, {
                       key: 'event',
                       value: eventId,
-                      items: eventCatalog,
+                      items: visibleEventCatalog,
                       onChange: (id) => update(i, { params: { ...(row.params || {}), id, days: eventDays }, value: '' }),
                     }),
                     h('input', {
@@ -1509,7 +1682,14 @@ window.__ModuleLoader__.load({
             !effectKnown ? h(UnknownHint, { code: row.effect }) : null,
           );
         }),
-        h('button', { className: 'eu4w-btn', onClick: () => onChange([...list, { effect: 'add_prestige', value: '' }]) }, t('effect.add')),
+        h('div', { className: 'eu4w-row' },
+          h('button', { className: 'eu4w-btn', onClick: () => onChange([...list, { effect: 'add_prestige', value: '' }]) }, t('effect.add')),
+          h('button', { className: 'eu4w-btn', onClick: () => onChange([...list, { effect: 'if', params: { limit: [], then: [] } }]) }, '加 IF 条件块'),
+          conditionSource ? h('button', {
+            className: 'eu4w-btn',
+            onClick: () => onChange([...list, { effect: 'if', params: { limit: conditionSource(), then: [] } }]),
+          }, '把当前条件复制为 IF limit') : null,
+        ),
       );
     }
 
@@ -1540,6 +1720,7 @@ window.__ModuleLoader__.load({
       .eu4w-tab:hover{color:var(--eu4-text)}
       .eu4w-tab.on{color:var(--eu4-gold);border-bottom-color:var(--eu4-gold)}
       .eu4w-body{flex:1;min-height:0;overflow:auto;padding:14px}
+      .eu4w-tabpane{display:flex;flex-direction:column;min-height:0;height:100%}
       .eu4w-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
       .eu4w-card{background:var(--eu4-panel);border:1px solid var(--eu4-line);border-radius:8px;padding:12px;min-width:0}
       .eu4w-card h3{margin:0 0 8px;font-size:13px;color:var(--eu4-gold);font-weight:650}
@@ -1637,6 +1818,9 @@ window.__ModuleLoader__.load({
       const [err, setErr] = useState('');
       const [busy, setBusy] = useState(false);
       const [activeTag, setActiveTagState] = useState('');
+      const [vanillaIsolation, setVanillaIsolation] = useFormState('ui.vanillaIsolation', true);
+      const hideVanilla = vanillaIsolation !== false;
+      const [isOverhaulMode, setIsOverhaulMode] = useFormState('ui.isOverhaulMode', false);
       const [tagDraft, setTagDraft] = useState('');
       const [messages, setMessages] = useState(null);
       const [dictionary, setDictionary] = useState(null);
@@ -1662,6 +1846,13 @@ window.__ModuleLoader__.load({
         }
       }, []);
       useEffect(() => { reloadLocales(); }, [reloadLocales]);
+      useEffect(() => {
+        const onBeforeUnload = () => {
+          try { writeWorkspace({ version: 1, savedAt: Date.now(), tab: tabRef.current, activeTag, queue, isOverhaulMode, hideVanilla, forms: Object.fromEntries(formMemory) }, true); } catch { /* ignore */ }
+        };
+        if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('beforeunload', onBeforeUnload);
+        return () => { if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener('beforeunload', onBeforeUnload); };
+      }, [activeTag, queue]);
       const t = useCallback((key, params) => {
         const raw = (messages && messages[key]) || CLIENT_MESSAGES[key] || key;
         return params ? fillParams(raw, params) : raw;
@@ -1776,6 +1967,7 @@ window.__ModuleLoader__.load({
         if (tab === 'missions') return h(MissionsTab, { state, setErr });
         if (tab === 'events') return h(EventsTab, { state, setErr });
         if (tab === 'decisions') return h(DecisionsTab, { state, setErr });
+        if (tab === 'bookmarks') return h(BookmarkTab, { state, setErr });
         if (tab === 'diplomacy') return h(DiplomacyTab, { state, setErr });
         if (tab === 'gui') return h(GUITab, { setErr });
         if (tab === 'mechanic') return h(MechanicTab, { setErr });
@@ -1814,6 +2006,20 @@ window.__ModuleLoader__.load({
               err ? h('span', { className: 'eu4w-err', title: err }, t('error.prefix', { message: err })) : null,
               h('button', { className: 'eu4w-btn', onClick: refresh, disabled: busy }, busy ? t('app.loading') : t('common.refresh')),
               queue.length ? h('button', { className: 'eu4w-btn primary', onClick: () => setTab('batch') }, t('queue.count', { count: queue.length })) : null,
+              h('label', { className: 'eu4w-check', title: '只影响列表/画布显示；原版与 Mod 数据始终全量加载，不影响编译和已有 Mod 内容。' },
+                h('input', {
+                  type: 'checkbox', checked: hideVanilla,
+                  onChange: (e) => setVanillaIsolation(e.target.checked),
+                }),
+                '仅隐藏原版视图（不改动底层文件）',
+              ),
+              h('label', { className: 'eu4w-check', title: '开启后，统合队列会额外要求 AI 生成原版覆盖文件；小修小改的 Mod 请保持关闭。' },
+                h('input', {
+                  type: 'checkbox', checked: isOverhaulMode,
+                  onChange: (e) => setIsOverhaulMode(e.target.checked),
+                }),
+                '【完全覆盖】开启后，原版事件/任务/决议将被空壳化，仅保留框架。小修小改的模组请务必关闭此功能。',
+              ),
               h('button', { className: 'eu4w-btn', style: { fontSize: 11 }, onClick: copyForm, disabled: !activeForm }, t('clip.copy')),
               h('button', { className: 'eu4w-btn', style: { fontSize: 11 }, onClick: pasteForm, disabled: !activeForm || !clipboardData }, t('clip.paste')),
               h('button', { className: 'eu4w-btn', style: { fontSize: 11 }, onClick: clearClipboard, disabled: !clipboardData }, t('clip.clear')),
@@ -1823,12 +2029,16 @@ window.__ModuleLoader__.load({
               h('button', { key: id, className: 'eu4w-tab' + (tab === id ? ' on' : ''), onClick: () => setTab(id) }, t(labelKey)),
             )),
             h(RefreshContext.Provider, { value: refreshToken },
+              h(VanillaIsolationContext.Provider, { value: hideVanilla },
+              h(OverhaulContext.Provider, { value: isOverhaulMode },
               h('div', {
                 // A new key remounts the tab after a forced refresh, so every
                 // panel re-reads its file instead of keeping stale form state.
-                className: 'eu4w-body',
+                className: 'eu4w-body eu4w-tabpane',
                 key: tab + ':' + refreshToken,
               }, body),
+              ),
+              ),
             ),
           ),
         ),
@@ -1948,9 +2158,152 @@ window.__ModuleLoader__.load({
     }
 
     /** Batch panel: view the queue and build/submit one consolidated prompt. */
+    function BookmarkTab({ setErr, state }) {
+      const { t } = useLocale();
+      const [form, setForm] = useFormState('bookmarkForm', {
+        id: 'hussite_war',
+        display_name: '胡斯战争',
+        description: '开局书签',
+        date: (state && state.currentStartDate) || '1437.1.1',
+        countries: ['TBO', 'BOH', 'HUN'],
+        easy_country: '',
+      });
+      const [tags, setTags] = useState([]);
+      const [tagError, setTagError] = useState('');
+      const [manualTag, setManualTag] = useState('');
+      const [msg, setMsg] = useState('');
+      const [preview, setPreview] = useState('');
+      useEffect(() => {
+        api('/country/tags')
+          .then((data) => { setTags(Array.isArray(data?.items) ? data.items : []); setTagError(''); })
+          .catch((e) => setTagError('读取国家 Tag 失败：' + String(e.message || e)));
+      }, []);
+      const setField = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
+      const toggleTag = (tag) => setForm((prev) => {
+        const list = prev.countries || [];
+        return {
+          ...prev,
+          countries: list.includes(tag) ? list.filter((item) => item !== tag) : [...list, tag],
+        };
+      });
+      const makePreview = () => {
+        const id = String(form.id || '').trim();
+        const countries = [...new Set((form.countries || []).map((tag) => String(tag).toUpperCase()))];
+        const code = [
+          'bookmark = {',
+          '\tname = "' + id + '_name"',
+          '\tdesc = "' + id + '_desc"',
+          '\tdate = ' + (form.date || ''),
+          ...countries.map((tag) => '\tcountry = ' + tag),
+          ...(String(form.easy_country || '').trim() ? ['\teasy_country = ' + String(form.easy_country).trim().toUpperCase()] : []),
+          '}',
+        ].join('\n');
+        setPreview(code);
+        return code;
+      };
+      const applyBookmark = async () => {
+        try {
+          setMsg('正在校验并写入…');
+          makePreview();
+          const result = await api('/bookmark/apply', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: form.id,
+              display_name: form.display_name,
+              description: form.description,
+              date: form.date,
+              countries: form.countries,
+              easy_country: form.easy_country || '',
+            }),
+          });
+          setMsg('已写入：' + result.file + ' | ' + (result.localisation || []).join('、'));
+          await api('/refresh', { method: 'POST', body: '{}' }).catch(() => {});
+        } catch (e) {
+          setMsg('写入失败：' + String(e.message || e));
+          setErr(String(e.message || e));
+        }
+      };
+      return h('div', { className: 'eu4w-col' },
+        h('div', { className: 'eu4w-card' },
+          h('h3', null, '剧本编辑器（Bookmarks）'),
+          h('div', { className: 'eu4w-grid' },
+            field('剧本 ID（英文）', h('input', {
+              className: 'eu4w-input', value: form.id || '', placeholder: '如 hussite_war',
+              onChange: (e) => setField('id', e.target.value),
+            })),
+            field('显示名称（中文）', h('input', {
+              className: 'eu4w-input', value: form.display_name || '', placeholder: '如 胡斯战争',
+              onChange: (e) => setField('display_name', e.target.value),
+            })),
+            field('日期', h('input', {
+              className: 'eu4w-input', value: form.date || '', placeholder: '1437.1.1',
+              onChange: (e) => setField('date', e.target.value),
+            })),
+            field('描述（中文）', h(AutoTextArea, {
+              value: form.description || '', minHeight: 60, toolbar: true,
+              onChange: (v) => setField('description', v),
+            })),
+          ),
+          h('h4', null, '推荐国家'),
+          tagError ? h('div', { className: 'eu4w-warn' }, tagError + '（可直接手动输入 Tag，或重启 DSH 后重试）') : null,
+          h('div', { className: 'eu4w-chips' },
+            ...(form.countries || []).map((tag) => h('span', { key: 'sel-' + tag, className: 'eu4w-pill eu4w-ok' },
+              '已选 ' + tag,
+              h('button', {
+                type: 'button', className: 'eu4w-btn', style: { marginLeft: 6, padding: '0 6px' },
+                title: '设为幸运国（easy_country）',
+                onClick: () => setField('easy_country', String(form.easy_country || '') === tag ? '' : tag),
+              }, String(form.easy_country || '') === tag ? '★' : '☆'),
+              h('button', {
+                type: 'button', className: 'eu4w-btn', style: { marginLeft: 4, padding: '0 6px' },
+                title: '取消该 Tag',
+                onClick: () => setForm((prev) => ({
+                  ...prev,
+                  countries: (prev.countries || []).filter((item) => item !== tag),
+                  easy_country: String(prev.easy_country || '') === tag ? '' : prev.easy_country,
+                })),
+              }, '✕'),
+            )),
+            ...tags.map((item) => h('button', {
+              key: item.tag, type: 'button',
+              className: 'eu4w-btn' + ((form.countries || []).includes(item.tag) ? ' primary' : ''),
+              title: item.name + (item.nameZh ? ' / ' + item.nameZh : ''),
+              onClick: () => toggleTag(item.tag),
+            }, item.tag + (item.nameZh ? ' · ' + item.nameZh : (item.name ? ' · ' + item.name : '')))),
+          ),
+          h('div', { className: 'eu4w-row' },
+            h('input', {
+              className: 'eu4w-input', style: { width: 100 }, maxLength: 3, value: manualTag,
+              placeholder: '手动 Tag',
+              onChange: (e) => setManualTag(String(e.target.value || '').toUpperCase()),
+            }),
+            h('button', {
+              className: 'eu4w-btn',
+              onClick: () => {
+                const tag = String(manualTag || '').trim().toUpperCase();
+                if (/^[A-Z0-9]{3}$/.test(tag) && !(form.countries || []).includes(tag)) {
+                  setForm((prev) => ({ ...prev, countries: [...(prev.countries || []), tag] }));
+                }
+                setManualTag('');
+              },
+            }, '加 Tag'),
+          ),
+          h('div', { className: 'eu4w-muted' }, h('code', null, '推荐国家会写成 `country = TAG`；不存在的 Tag 会被后端拦截。')),
+          h('div', { className: 'eu4w-row' },
+            h('button', { className: 'eu4w-btn', onClick: () => setForm((prev) => ({ ...prev, countries: [], easy_country: '' })) }, '取消 Tag'),
+            h('button', { className: 'eu4w-btn', onClick: makePreview }, '预览剧本代码'),
+            h('button', { className: 'eu4w-btn primary', onClick: applyBookmark }, '写入游戏内容'),
+            msg ? h('span', { className: 'eu4w-muted' }, msg) : null,
+          ),
+          preview ? h('textarea', { className: 'eu4w-area', rows: 10, readOnly: true, value: preview, spellCheck: false }) : null,
+        ),
+      );
+    }
+
     function BatchTab({ setErr }) {
       const { t } = useLocale();
       const { queue, refresh } = useQueue();
+      const isOverhaulMode = useOverhaulMode();
       const catalog = useProvinceCatalog();
       const provinceById = useMemo(() => {
         const map = new Map();
@@ -1959,6 +2312,7 @@ window.__ModuleLoader__.load({
       }, [catalog.items]);
       const [prompt, setPrompt] = useState('');
       const [msg, setMsg] = useState('');
+      const [pipelineMsg, setPipelineMsg] = useState('');
       const [pathReport, setPathReport] = useState(null);
       const [modCheck, setModCheck] = useState(null);
       const [readbacks, setReadbacks] = useState(null);
@@ -2010,7 +2364,7 @@ window.__ModuleLoader__.load({
       };
       const build = async () => {
         try {
-          const data = await api('/queue/build', { method: 'POST', body: '{}' });
+          const data = await api('/queue/build', { method: 'POST', body: JSON.stringify({ isOverhaulMode }) });
           setPrompt(data.prompt);
           setMsg('');
         } catch (e) {
@@ -2019,7 +2373,7 @@ window.__ModuleLoader__.load({
       };
       const submit = async () => {
         try {
-          const data = await api('/queue/submit', { method: 'POST', body: '{}' });
+          const data = await api('/queue/submit', { method: 'POST', body: JSON.stringify({ isOverhaulMode }) });
           setPrompt(data.prompt);
           setMsg(t('queue.pending'));
           await api('/refresh', { method: 'POST', body: '{}' }).catch(() => {});
@@ -2040,6 +2394,24 @@ window.__ModuleLoader__.load({
           }
           setPathReport(rows);
         } catch (e) { setErr(String(e.message || e)); }
+      };
+      const runPipeline = async () => {
+        try {
+          setPipelineMsg('正在逐个处理队列…');
+          const data = await api('/queue/apply', {
+            method: 'POST',
+            body: JSON.stringify({ isOverhaulMode }),
+          });
+          const rows = data.results || [];
+          const failedRows = rows.filter((row) => !row.ok);
+          setPipelineMsg(
+            '流水线完成：' + (rows.length - failedRows.length) + '/' + rows.length + ' 成功'
+            + (failedRows.length
+              ? '；失败：' + failedRows.map((row) => row.targetId + ' → ' + (row.error || '未知错误')).join('；')
+              : ''),
+          );
+          await refresh();
+        } catch (e) { setPipelineMsg('流水线失败：' + String(e.message || e)); }
       };
       const remove = async (id) => {
         await api('/queue/remove', { method: 'POST', body: JSON.stringify({ id }) });
@@ -2080,10 +2452,12 @@ window.__ModuleLoader__.load({
           h('div', { className: 'eu4w-row' },
             h('button', { className: 'eu4w-btn primary', onClick: build, disabled: !queue.length }, t('queue.build')),
             h('button', { className: 'eu4w-btn', onClick: submit, disabled: !queue.length }, t('queue.submit')),
+            h('button', { className: 'eu4w-btn primary', onClick: runPipeline, disabled: !queue.length }, '本地流水线执行'),
             h('button', { className: 'eu4w-btn', onClick: checkPaths, disabled: !queue.length }, t('paths.check')),
             h('button', { className: 'eu4w-btn', onClick: verifyQueue, disabled: !queue.length }, t('verify.run')),
             msg ? h('span', { className: 'eu4w-muted' }, msg) : null,
           ),
+          pipelineMsg ? h('div', { className: 'eu4w-muted' }, pipelineMsg) : null,
           readbacks ? h('div', { className: 'eu4w-col eu4w-stat' },
             ...readbacks.map((row, i) => {
               const info = readbackLabel(row.data);
@@ -2271,26 +2645,91 @@ window.__ModuleLoader__.load({
     }
 
     /** Country management: modify an existing tag or create a brand-new one. */
+    /** Pure queue payload: English stays in script_data, Chinese in localization_data. */
+    function countryQueuePayload(form, mode, targetFile = '') {
+      const cfg = form || {};
+      const tag = String(cfg.tag || '').trim().toUpperCase();
+      const scriptData = { name: cfg.name || '' };
+      if (cfg.is_lucky === true) scriptData.is_lucky = true;
+      for (const key of ['government', 'religion', 'technology_group', 'primary_culture']) {
+        if (cfg[key]) scriptData[key] = cfg[key];
+      }
+      if (Number(cfg.capital)) scriptData.capital = Number(cfg.capital);
+      if (cfg.government_rank !== '' && cfg.government_rank !== undefined) scriptData.government_rank = Number(cfg.government_rank);
+      if (cfg.monarchGivenName || cfg.monarchSurname || cfg.monarchName) {
+        const given = cfg.monarchGivenName || cfg.monarchName || '';
+        const surname = cfg.monarchSurname || '';
+        scriptData.add_monarch = {
+          name: given || surname,
+          dynasty: given ? surname : '',
+          adm: Number(cfg.adm) || 0,
+          dip: Number(cfg.dip) || 0,
+          mil: Number(cfg.mil) || 0,
+          birth_date: cfg.birthDate || '',
+          death_date: cfg.deathDate || '',
+        };
+      }
+      if (mode === 'new') {
+        return { tag, name: cfg.name || '', nameZh: cfg.nameZh || '', localisation: true, ...scriptData };
+      }
+      return {
+        target_tag: tag,
+        is_lucky: cfg.is_lucky === true,
+        target_file: targetFile || ('history/countries/' + tag + '.txt'),
+        script_data: scriptData,
+        localization_data: cfg.nameZh ? { [tag]: cfg.nameZh } : {},
+        localisation: true,
+      };
+    }
+
     function CountryTab({ setErr }) {
       const { t } = useLocale();
       const { enqueue } = useQueue();
+      const { setActiveTag } = useTagContext();
       const { techGroups, governments, religions, cultures, cultureGroups } = useDictionary();
       const [mode, setMode] = useState('modify');
       const [cfg, setCfg, cfgDraft] = useFormState('countryForm', {
-        tag: 'BOH', name: 'Bohemia', government: '', religion: '',
+        tag: 'BOH', name: 'Bohemia', nameZh: '波希米亚', government: '', religion: '',
         technology_group: '', primary_culture: '', capital: '',
-        monarchName: '', adm: '', dip: '', mil: '', birthDate: '', deathDate: '',
+        monarchGivenName: '', monarchSurname: '', monarchName: '', adm: '', dip: '', mil: '', birthDate: '', deathDate: '',
+        is_lucky: false,
         localisation: true,
       });
+      const [loadedNames, setLoadedNames] = useState({ en: '', zh: '' });
       const [file, setFile] = useState('');
       const [msg, setMsg] = useState('');
+      const [applyMsg, setApplyMsg] = useState('');
+      const dateParts = (value) => {
+        const parts = String(value || '').split('.');
+        return [parts[0] || '', parts[1] || '', parts[2] || ''];
+      };
+      const updateDatePart = (key, index, value) => {
+        const parts = dateParts(cfg[key]);
+        parts[index] = String(value || '').replace(/[^\d]/g, '');
+        const text = parts.join('.').replace(/\.+$/, '');
+        set(key, text);
+      };
+      const dateInputs = (key) => {
+        const parts = dateParts(cfg[key]);
+        return h('div', { className: 'eu4w-row' },
+          h('input', { className: 'eu4w-input', type: 'number', style: { width: 80 }, min: 1, max: 9999, placeholder: '年', value: parts[0], onChange: (e) => updateDatePart(key, 0, e.target.value) }),
+          h('span', { className: 'eu4w-muted' }, '年'),
+          h('input', { className: 'eu4w-input', type: 'number', style: { width: 48 }, min: 1, max: 12, placeholder: '月', value: parts[1], onChange: (e) => updateDatePart(key, 1, e.target.value) }),
+          h('span', { className: 'eu4w-muted' }, '月'),
+          h('input', { className: 'eu4w-input', type: 'number', style: { width: 48 }, min: 1, max: 31, placeholder: '日', value: parts[2], onChange: (e) => updateDatePart(key, 2, e.target.value) }),
+          h('span', { className: 'eu4w-muted' }, '日'),
+        );
+      };
       const set = (key, value) => setCfg((prev) => ({ ...prev, [key]: value }));
       const flatten = (src) => ({
         ...src,
+        name: src.name || '',
+        nameZh: src.nameZh || '',
         capital: src.capital ?? '',
-        monarchName: src.add_monarch?.name || '', adm: src.add_monarch?.adm ?? '',
+        monarchGivenName: src.add_monarch?.name || '', monarchSurname: src.add_monarch?.dynasty || '', monarchName: src.add_monarch?.name || '', adm: src.add_monarch?.adm ?? '',
         dip: src.add_monarch?.dip ?? '', mil: src.add_monarch?.mil ?? '',
         birthDate: src.add_monarch?.birth_date || '', deathDate: src.add_monarch?.death_date || '',
+        is_lucky: src.is_lucky === true,
         localisation: src.localisation !== false,
       });
       const applyNL = (config) => {
@@ -2302,29 +2741,46 @@ window.__ModuleLoader__.load({
         try {
           const d = await api('/history/country?tag=' + encodeURIComponent(cfg.tag));
           setFile(d.file || '');
-          setCfg((prev) => ({ ...prev, name: d.name || prev.name, tag: d.tag || prev.tag }));
+          const en = d.name || cfg.name || '';
+          const zh = d.nameZh || '';
+          setLoadedNames({ en, zh });
+          setCfg((prev) => ({ ...prev, name: en || prev.name, nameZh: zh || prev.nameZh, tag: d.tag || prev.tag }));
           setErr('');
+        } catch (e) { setErr(String(e.message || e)); }
+      };
+      const applyNameNow = async () => {
+        const tag = String(cfg.tag || '').trim().toUpperCase();
+        if (!/^[A-Z0-9]{3}$/.test(tag)) { setErr(t('app.tagInvalid')); return; }
+        if (setActiveTag) setActiveTag(tag);
+        if (!String(cfg.name || '').trim()) { setErr('英文国家名称不能为空'); return; }
+        try {
+          const result = await api('/country/name', {
+            method: 'POST',
+            body: JSON.stringify({ tag, name: cfg.name, nameZh: cfg.nameZh || '' }),
+          });
+          setApplyMsg('已写入：' + result.history.file + ' | ' + (result.localisation || []).join('、')
+            + (result.history.unmappable ? '（警告：原文件含非 CP-1252 字符，已按 latin1 写入）' : ''));
+          setFile(result.history.file || file);
+          setErr('');
+          await api('/refresh', { method: 'POST', body: '{}' }).catch(() => {});
         } catch (e) { setErr(String(e.message || e)); }
       };
       const apply = async () => {
         const tag = String(cfg.tag || '').trim().toUpperCase();
         if (!/^[A-Z0-9]{3}$/.test(tag)) { setErr(t('app.tagInvalid')); return; }
-        const data = { tag };
-        for (const key of ['name', 'government', 'religion', 'technology_group', 'primary_culture']) if (cfg[key]) data[key] = cfg[key];
-        if (Number(cfg.capital)) data.capital = Number(cfg.capital);
-        if (cfg.monarchName) {
-          data.add_monarch = {
-            name: cfg.monarchName, adm: Number(cfg.adm) || 0,
-            dip: Number(cfg.dip) || 0, mil: Number(cfg.mil) || 0,
-            birth_date: cfg.birthDate || '', death_date: cfg.deathDate || '',
-          };
+        if (setActiveTag) setActiveTag(tag);
+        const targetFile = mode === 'new'
+          ? `history/countries/${tag} - ${cfg.name || tag}.txt`
+          : (file || `history/countries/${tag} - ${tag}.txt`);
+        let data;
+        try {
+          data = countryQueuePayload(cfg, mode, targetFile);
+        } catch (e) {
+          setErr('构建国家载荷失败：' + String(e.message || e));
+          return;
         }
-        if (mode === 'new') data.localisation = true;
         try {
           const targetType = mode === 'new' ? 'new_tag' : 'country_history';
-          const targetFile = mode === 'new'
-            ? `history/countries/${tag} - ${cfg.name || tag}.txt`
-            : (file || `history/countries/${tag} - ${tag}.txt`);
           const result = await enqueue({
             targetType,
             action: mode === 'new' ? 'create' : 'modify',
@@ -2353,7 +2809,24 @@ window.__ModuleLoader__.load({
             file ? h('span', { className: 'eu4w-mono eu4w-muted' }, t('map.countryFile', { file })) : null,
           ),
           h('div', { className: 'eu4w-grid' },
-            field(t('country.name'), h('input', { className: 'eu4w-input', value: cfg.name, onChange: (e) => set('name', e.target.value) })),
+            field('国家名称 (英文 Key)', h('input', {
+              className: 'eu4w-input', value: cfg.name || '', placeholder: '如 Bohemia',
+              onChange: (e) => {
+                const value = e.target.value;
+                setCfg((prev) => {
+                  const next = { ...prev, name: value };
+                  const original = String(loadedNames.en || '').trim().toLowerCase();
+                  if (original && value.trim().toLowerCase() === original && loadedNames.zh) {
+                    next.nameZh = loadedNames.zh;
+                  }
+                  return next;
+                });
+              },
+            })),
+            field('国家名称 (中文本地化)', h('input', {
+              className: 'eu4w-input', value: cfg.nameZh || '', placeholder: '如 波希米亚',
+              onChange: (e) => set('nameZh', e.target.value),
+            })),
             field(t('country.government'), h(SearchSelect, {
               value: cfg.government,
               options: governments.length ? governments : [{ value: 'monarchy', keywords: 'monarchy' }],
@@ -2381,16 +2854,38 @@ window.__ModuleLoader__.load({
               placeholder: t('country.primary_culture'),
               onChange: (value) => set('primary_culture', value),
             })),
+            field('开局政府等级', h('select', {
+              className: 'eu4w-select', value: cfg.government_rank ?? '',
+              onChange: (e) => set('government_rank', e.target.value),
+            },
+              h('option', { value: '' }, '不修改'),
+              h('option', { value: '1' }, '1 · 公国 / Duchy'),
+              h('option', { value: '2' }, '2 · 王国 / Kingdom'),
+              h('option', { value: '3' }, '3 · 帝国 / Empire'),
+            )),
             field(t('country.capital'), h('input', { className: 'eu4w-input', type: 'number', value: cfg.capital, onChange: (e) => set('capital', e.target.value) })),
+          ),
+          h('div', { className: 'eu4w-row' },
+            h('button', { className: 'eu4w-btn primary', onClick: applyNameNow }, '应用名称到游戏内容'),
+            h('span', { className: 'eu4w-muted' }, '英文写入 history/countries/*.txt；中文写入带 BOM 的 .yml，并同步当前游戏语言文件。'),
+          ),
+          applyMsg ? h('div', { className: 'eu4w-ok', style: { wordBreak: 'break-all' } }, applyMsg) : null,
+          h('label', { className: 'eu4w-check' },
+            h('input', {
+              type: 'checkbox', checked: cfg.is_lucky === true,
+              onChange: (e) => set('is_lucky', e.target.checked),
+            }),
+            '设为幸运国（开局 add_country_modifier = { name = "lucky_nation" duration = -1 }）',
           ),
           h('h4', null, t('map.monarch')),
           h('div', { className: 'eu4w-grid' },
-            field(t('map.monarchName'), h('input', { className: 'eu4w-input', value: cfg.monarchName, onChange: (e) => set('monarchName', e.target.value) })),
+            field('君主名（名）', h('input', { className: 'eu4w-input', value: cfg.monarchGivenName ?? cfg.monarchName, placeholder: '如 Jan', onChange: (e) => set('monarchGivenName', e.target.value) })),
+            field('君主姓（姓/王朝）', h('input', { className: 'eu4w-input', value: cfg.monarchSurname, placeholder: '如 z Podebrad', onChange: (e) => set('monarchSurname', e.target.value) })),
             field(t('map.adm'), h('input', { className: 'eu4w-input', type: 'number', value: cfg.adm, onChange: (e) => set('adm', e.target.value) })),
             field(t('map.dip'), h('input', { className: 'eu4w-input', type: 'number', value: cfg.dip, onChange: (e) => set('dip', e.target.value) })),
             field(t('map.mil'), h('input', { className: 'eu4w-input', type: 'number', value: cfg.mil, onChange: (e) => set('mil', e.target.value) })),
-            field(t('map.birthDate'), h('input', { className: 'eu4w-input', value: cfg.birthDate, placeholder: '1444.11.11', onChange: (e) => set('birthDate', e.target.value) })),
-            field(t('map.deathDate'), h('input', { className: 'eu4w-input', value: cfg.deathDate, placeholder: '1460.1.1', onChange: (e) => set('deathDate', e.target.value) })),
+            field(t('map.birthDate'), dateInputs('birthDate')),
+            field(t('map.deathDate'), dateInputs('deathDate')),
           ),
           mode === 'new' ? h('div', { className: 'eu4w-warn' }, t('country.flagNote')) : null,
           h('div', { className: 'eu4w-row' },
@@ -2673,8 +3168,12 @@ window.__ModuleLoader__.load({
           ...ideas.map((idea, i) => h('div', { className: 'eu4w-card', key: 'idea-' + i },
             h('h4', null, t('ideas.idea', { index: i + 1 })),
             h('div', { className: 'eu4w-grid' },
-              field(t('ideas.id'), h('input', { className: 'eu4w-input', value: idea.id, onChange: (e) => updateIdea(i, { id: e.target.value }) })),
-              field(t('ideas.name'), h('input', { className: 'eu4w-input', value: idea.name, onChange: (e) => updateIdea(i, { name: e.target.value }) })),
+              field('英文 ID（脚本唯一 key）', h('input', {
+              className: 'eu4w-input', value: idea.id,
+              onChange: (e) => updateIdea(i, { id: e.target.value }),
+            })),
+            h('div', { className: 'eu4w-muted', style: { fontSize: 11 } }, '保存时自动规范为 <TAG>_idea_N；本地化键为 <ID> 与 <ID>_desc。'),
+            field(t('ideas.name'), h('input', { className: 'eu4w-input', value: idea.name, onChange: (e) => updateIdea(i, { name: e.target.value }) })),
               field(t('ideas.desc'), h(AutoTextArea, {
               value: idea.desc, minHeight: 60, toolbar: true,
               onChange: (v) => updateIdea(i, { desc: v }),
@@ -3314,6 +3813,10 @@ window.__ModuleLoader__.load({
       const { enqueue } = useQueue();
       const [path, setPath, pathDraft] = useFormState('missionForm.path', 'missions/zz_eu4_workbench_missions.txt');
       const [nodes, setNodes, nodesDraft] = useFormState('missionForm.nodes', []);
+      const [canvas, setCanvas] = useFormState('missionForm.canvas', { x: 0, y: 0, zoom: 1 });
+      const [panning, setPanning] = useState(null);
+      const GRID = MISSION_GRID_SIZE;
+      const snapGrid = snapMissionCoordinate;
       const [removedNodes, setRemovedNodes] = useState([]);
       const [selected, setSelected] = useState(null);
       const [linkFrom, setLinkFrom] = useState(null);
@@ -3338,8 +3841,9 @@ window.__ModuleLoader__.load({
             conditions: m.conditions || [],
             rewards: m.rewards || [],
             isNew: false,
-            x: 40 + (i % 3) * 240,
-            y: 40 + Math.floor(i / 3) * 120,
+            source: d.source === 'vanilla' ? 'vanilla' : 'mod',
+            x: snapGrid(40 + (i % 3) * 240),
+            y: snapGrid(40 + Math.floor(i / 3) * 120),
           })));
           setSelected(null); setAiPrompt(''); setAiMessage(''); setErr('');
           setNlFilled(false); setNlDirty(false);
@@ -3359,8 +3863,8 @@ window.__ModuleLoader__.load({
         setNlDirty(true);
         const id = 'new_mission_' + (nodes.length + 1);
         setNodes([...nodes, {
-          id, title: id, desc: '', icon: '', required: [], conditions: [], rewards: [], isNew: true,
-          x: 40 + (nodes.length % 3) * 240, y: 40 + Math.floor(nodes.length / 3) * 120,
+          id, title: id, desc: '', icon: '', required: [], conditions: [], rewards: [], isNew: true, source: 'mod',
+          x: snapGrid(40 + (nodes.length % 3) * 240), y: snapGrid(40 + Math.floor(nodes.length / 3) * 120),
         }]);
       };
       const demo = () => {
@@ -3400,16 +3904,7 @@ window.__ModuleLoader__.load({
         file: path,
         tag: activeTag || null,
         removedNodeIds: removedNodes,
-        nodes: nodes.map((n) => ({
-          id: n.id,
-          slot: n.icon || '',
-          name: n.title || n.id,
-          description: n.desc || '',
-          required: n.required || [],
-          conditions: conditionPayloads(n.conditions || []),
-          rewards: n.rewards || [],
-          isNew: n.isNew === true,
-        })),
+        nodes: nodes.map(missionNodePayload),
       });
       // AI payload says "update", the change queue says "modify": keep both
       // vocabularies apart so enqueue() never sends an unrepresentable action.
@@ -3458,11 +3953,43 @@ window.__ModuleLoader__.load({
           const y = Math.max(0, Math.min(700, e.clientY - rect.top - 24));
           setNodes((prev) => prev.map((n) => n.id === dragging ? { ...n, x, y } : n));
         };
-        const up = () => setDragging(null);
+        const up = () => {
+          if (dragging) {
+            setNodes((prev) => prev.map((n) => n.id === dragging
+              ? { ...n, x: snapGrid(n.x), y: snapGrid(n.y) }
+              : n));
+          }
+          setDragging(null);
+        };
         window.addEventListener('mousemove', move);
         window.addEventListener('mouseup', up);
         return () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
       }, [dragging]);
+      useEffect(() => {
+        if (!panning) return undefined;
+        const move = (e) => setCanvas((prev) => ({ ...prev, x: panning.x + e.clientX - panning.sx, y: panning.y + e.clientY - panning.sy }));
+        const up = () => setPanning(null);
+        window.addEventListener('mousemove', move);
+        window.addEventListener('mouseup', up);
+        return () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+      }, [panning, setCanvas]);
+      useEffect(() => {
+        if (!selected) return undefined;
+        const onKey = (e) => {
+          const tag = String(e.target?.tagName || '').toLowerCase();
+          if (['input', 'textarea', 'select'].includes(tag) || e.target?.isContentEditable) return;
+          const step = e.shiftKey ? GRID : 10;
+          const delta = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+          if (!delta) return;
+          e.preventDefault();
+          setNlDirty(true);
+          setNodes((prev) => prev.map((n) => n.id === selected
+            ? { ...n, x: Math.max(0, Math.round(n.x + delta[0])), y: Math.max(0, Math.round(n.y + delta[1])) }
+            : n));
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [selected, setNodes]);
       const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
       const edges = [];
       for (const n of nodes) for (const r of n.required || []) {
@@ -3501,8 +4028,34 @@ window.__ModuleLoader__.load({
           queueMsg ? h('span', { className: 'eu4w-muted' }, queueMsg) : null,
           linkFrom ? h('span', { className: 'eu4w-pill eu4w-warn' }, t('mission.front', { id: linkFrom })) : null,
         ),
+        h('div', { className: 'eu4w-row' },
+          h('span', { className: 'eu4w-muted' }, `画布缩放：${Math.round((canvas.zoom || 1) * 100)}%`),
+          h('button', { className: 'eu4w-btn', onClick: () => setCanvas({ x: 0, y: 0, zoom: 1 }) }, '重置视图'),
+          h('span', { className: 'eu4w-muted' }, '滚轮缩放，Alt+拖动平移'),
+        ),
         h('div', { className: 'eu4w-split' },
-          h('div', { className: 'eu4w-canvas', ref: canvasRef, style: { height: 520 } },
+          h('div', { className: 'eu4w-canvas', ref: canvasRef, style: { height: 520 },
+            onWheel: (e) => {
+              if (e.altKey) {
+                e.preventDefault();
+                const next = Math.max(0.4, Math.min(2, (canvas.zoom || 1) * (e.deltaY > 0 ? 0.9 : 1.1)));
+                setCanvas((prev) => ({ ...prev, zoom: next }));
+              }
+            },
+            onMouseDown: (e) => {
+              if (e.altKey || e.button === 1) {
+                e.preventDefault();
+                setPanning({ x: canvas.x, y: canvas.y, sx: e.clientX, sy: e.clientY });
+              }
+            },
+          },
+            h('div', {
+              style: {
+                position: 'relative', width: 1400, height: 700,
+                transform: `translate(${canvas.x || 0}px, ${canvas.y || 0}px) scale(${canvas.zoom || 1})`,
+                transformOrigin: '0 0',
+              },
+            },
             h('svg', { className: 'eu4w-edge', viewBox: '0 0 1400 700', preserveAspectRatio: 'none' },
               ...edges.map((e) => h('line', {
                 key: e.key, x1: e.from.x + 180, y1: e.from.y + 30, x2: e.to.x, y2: e.to.y + 30,
@@ -3522,6 +4075,7 @@ window.__ModuleLoader__.load({
                 h('button', { className: 'eu4w-btn', style: { padding: '2px 6px', fontSize: 10 }, onMouseDown: (e) => e.stopPropagation(), onClick: (e) => { e.stopPropagation(); setLinkFrom(n.id); } }, t('mission.setFront')),
               ),
             )),
+            ),
           ),
           h('div', { className: 'eu4w-col' },
             h('div', { className: 'eu4w-card' },
@@ -3542,6 +4096,22 @@ window.__ModuleLoader__.load({
                     setSelected(next);
                   },
                 })),
+                field(t('mission.posX') || '横坐标 (X)', h('input', {
+                  className: 'eu4w-input', type: 'number', step: 10, value: Math.round(Number(sel.x) || 0),
+                  onChange: (e) => update({ x: Math.round(Number(e.target.value) || 0) }),
+                })),
+                field(t('mission.posY') || '纵坐标 (Y)', h('input', {
+                  className: 'eu4w-input', type: 'number', step: 10, value: Math.round(Number(sel.y) || 0),
+                  onChange: (e) => update({ y: Math.round(Number(e.target.value) || 0) }),
+                })),
+                h('div', { className: 'eu4w-row' },
+                  h('button', { className: 'eu4w-btn', onClick: () => update({ x: 0, y: 0 }) }, t('mission.posReset') || '重置至原点 (0,0)'),
+                  h('button', { className: 'eu4w-btn', onClick: () => update({ x: snapGrid(sel.x), y: snapGrid(sel.y) }) }, t('mission.posSnap') || '吸附到 100 网格'),
+                ),
+                h('label', { className: 'eu4w-check' },
+                  h('input', { type: 'checkbox', checked: sel.generic === true, onChange: (e) => update({ generic: e.target.checked }) }),
+                  t('mission.generic') || '通用任务 (generic = yes)',
+                ),
                 field(t('mission.slot'), h('input', {
                   className: 'eu4w-input', value: sel.icon || '', placeholder: t('mission.slotPlaceholder'),
                   onChange: (e) => update({ icon: e.target.value }),
@@ -3573,7 +4143,8 @@ window.__ModuleLoader__.load({
                 h('h4', null, t('label.trigger')),
                 h(ConditionRows, { rows: sel.conditions || [], onChange: (rows) => update({ conditions: rows }) }),
                 h('h4', null, t('label.effect')),
-                h(EffectRows, { rows: sel.rewards || [], onChange: (rows) => update({ rewards: rows }) }),
+                h(EffectRows, { rows: sel.rewards || [], onChange: (rows) => update({ rewards: rows }), conditionSource: () => sel.conditions || [] }),
+                h(LogicPreview, { conditions: sel.conditions || [], effects: sel.rewards || [] }),
               ) : h('div', { className: 'eu4w-muted' }, t('mission.clickEdit')),
             ),
             h('div', { className: 'eu4w-card' },
@@ -3758,6 +4329,7 @@ window.__ModuleLoader__.load({
       const { t } = useLocale();
       const { activeTag } = useTagContext();
       const { enqueue } = useQueue();
+      const hideVanilla = useVanillaIsolation();
       const [namespace, setNamespace] = useState('');
       const [data, setData] = useState(null);
       const [selected, setSelected] = useState(null);
@@ -3765,6 +4337,9 @@ window.__ModuleLoader__.load({
       const [isNew, setIsNew, isNewDraft] = useFormState('eventForm.isNew', false);
       const [nlFilled, setNlFilled] = useState(false);
       const [nlDirty, setNlDirty] = useState(false);
+      const [eventPositions, setEventPositions] = useFormState('eventForm.nodePositions', {});
+      const [dragNode, setDragNode] = useState(null);
+      const eventCanvasRef = useRef(null);
       const categoryLabel = (code) => {
         const key = 'category.' + code;
         const text = t(key);
@@ -3794,7 +4369,7 @@ window.__ModuleLoader__.load({
         api('/event/form?path=' + encodeURIComponent(selected.path) + '&id=' + encodeURIComponent(selected.id))
           .then((d) => {
             if (!alive) return;
-            setForm({ ...d, targetTag: d.targetTag || activeTag || '' }); setFormMsg(''); setAiPrompt(''); setAiMessage('');
+            setForm({ ...d, source: selected?.source === 'vanilla' ? 'vanilla' : 'mod', targetTag: d.targetTag || activeTag || '' }); setFormMsg(''); setAiPrompt(''); setAiMessage('');
             setNlFilled(false); setNlDirty(false);
           })
           .catch((e) => { if (alive) { setForm(null); setFormMsg(String(e.message || e)); } });
@@ -3818,6 +4393,10 @@ window.__ModuleLoader__.load({
           localisationFile: 'localisation/zz_eu4_workbench_l_simp_chinese.yml',
           fireOnlyOnce: false,
           major: false,
+          mtthMonths: 0,
+          isTriggeredOnly: false,
+          trigger_events: [],
+          source: 'mod',
           conditions: [],
           options: [{ name: '', effects: [{ effect: 'add_prestige', value: '' }] }],
           original: '',
@@ -3847,6 +4426,10 @@ window.__ModuleLoader__.load({
           localisationFile: event.localisationFile || 'localisation/zz_eu4_workbench_l_simp_chinese.yml',
           fireOnlyOnce: event.fireOnlyOnce === true,
           major: event.major === true,
+          mtthMonths: Number(event.mtthMonths ?? event.mtth?.months ?? 0) || 0,
+          isTriggeredOnly: event.isTriggeredOnly === true,
+          trigger_events: Array.isArray(event.trigger_events) ? event.trigger_events : [],
+          source: event.source === 'vanilla' ? 'vanilla' : 'mod',
           conditions: conditionPayloads(event.conditions || []),
           options: event.options || [],
           original: '',
@@ -3878,6 +4461,29 @@ window.__ModuleLoader__.load({
         setForm((prev) => (prev ? {
           ...prev,
           options: (prev.options || []).filter((_, i) => i !== index),
+        } : prev));
+      };
+      const addTriggerEvent = () => {
+        setNlDirty(true);
+        setForm((prev) => (prev ? {
+          ...prev,
+          trigger_events: [...(prev.trigger_events || []), {
+            target_id: '', days: 0, trigger_context: 'option', option_index: 0,
+          }],
+        } : prev));
+      };
+      const updateTriggerEvent = (index, patch) => {
+        setNlDirty(true);
+        setForm((prev) => (prev ? {
+          ...prev,
+          trigger_events: (prev.trigger_events || []).map((row, i) => (i === index ? { ...row, ...patch } : row)),
+        } : prev));
+      };
+      const removeTriggerEvent = (index) => {
+        setNlDirty(true);
+        setForm((prev) => (prev ? {
+          ...prev,
+          trigger_events: (prev.trigger_events || []).filter((_, i) => i !== index),
         } : prev));
       };
       /** Payload form: effective target Tag + days-only modifier durations. */
@@ -3933,6 +4539,10 @@ window.__ModuleLoader__.load({
           localisationFile: payloadForm.localisationFile || 'localisation/zz_eu4_workbench_l_simp_chinese.yml',
           fireOnlyOnce: payloadForm.fireOnlyOnce === true,
           major: payloadForm.major === true,
+          mtthMonths: Number(payloadForm.mtthMonths) || 0,
+          isTriggeredOnly: payloadForm.isTriggeredOnly === true,
+          trigger_events: payloadForm.trigger_events || [],
+          source: payloadForm.source === 'vanilla' ? 'vanilla' : 'mod',
           conditions: payloadForm.conditions || [],
           options: payloadForm.options || [],
         };
@@ -3985,7 +4595,27 @@ window.__ModuleLoader__.load({
         try { await navigator.clipboard.writeText(aiPrompt); setAiMessage(t('ai.copied')); }
         catch { setAiMessage(t('ai.copyFailed')); }
       };
-      const nodes = data?.nodes || [];
+      const draftNode = isNew && form?.id ? {
+        id: form.id,
+        kind: form.kind || 'country_event',
+        title: form.title || form.id,
+        desc: form.desc || '',
+        source: 'mod',
+        path: form.file || 'events/zz_eu4_workbench_events.txt',
+        relative: form.file || 'events/zz_eu4_workbench_events.txt',
+        line: 0,
+        namespace: form.namespace || 'new_event',
+        triggerTags: form.targetTag ? [String(form.targetTag).toUpperCase()] : [],
+        scriptTags: [],
+        fireOnlyOnce: form.fireOnlyOnce === true,
+        major: form.major === true,
+        special: form.fireOnlyOnce === true || form.major === true,
+        depth: 0,
+        edges: [],
+        isNew: true,
+        tagMatch: null,
+      } : null;
+      const nodes = [...(data?.nodes || []), ...(draftNode ? [draftNode] : [])];
       const edges = data?.edges || [];
       const matchesCategory = (n) => category === 'all' || (category === 'special' ? !!n.special : !n.special);
       const matchesTag = (n) => {
@@ -3993,7 +4623,7 @@ window.__ModuleLoader__.load({
         const ns = String(n.namespace || '').toLowerCase();
         return ns.includes(activeTag.toLowerCase()) || (n.triggerTags || []).includes(activeTag);
       };
-      const kept = nodes.filter((n) => matchesCategory(n) && matchesTag(n));
+      const kept = nodes.filter((n) => (!hideVanilla || n.source !== 'vanilla') && matchesCategory(n) && matchesTag(n));
       const keptIds = new Set(kept.map((n) => n.id));
       const keptEdges = edges.filter((e) => keptIds.has(e.from) && keptIds.has(e.to));
       useEffect(() => {
@@ -4008,6 +4638,13 @@ window.__ModuleLoader__.load({
       }
       const positions = new Map();
       for (const [d, list] of depthGroups) list.forEach((n, i) => positions.set(n.id, { x: 30 + d * 260, y: 30 + i * 110 }));
+      // User-dragged positions win over the automatic depth layout.
+      for (const n of kept) {
+        const saved = eventPositions[n.id];
+        if (saved && Number.isFinite(Number(saved.x)) && Number.isFinite(Number(saved.y))) {
+          positions.set(n.id, { x: Number(saved.x), y: Number(saved.y) });
+        }
+      }
       const predecessors = new Set();
       const successors = new Set();
       if (selected) {
@@ -4015,6 +4652,20 @@ window.__ModuleLoader__.load({
       }
       const width = Math.max(800, (Math.max(0, ...positions.values().map((p) => p.x)) + 300));
       const height = Math.max(420, (Math.max(0, ...positions.values().map((p) => p.y)) + 140));
+      useEffect(() => {
+        if (!dragNode) return undefined;
+        const move = (e) => {
+          const rect = eventCanvasRef.current?.getBoundingClientRect();
+          if (!rect) return;
+          const x = Math.max(0, e.clientX - rect.left + (eventCanvasRef.current?.scrollLeft || 0) - dragNode.dx);
+          const y = Math.max(0, e.clientY - rect.top + (eventCanvasRef.current?.scrollTop || 0) - dragNode.dy);
+          setEventPositions((prev) => ({ ...prev, [dragNode.id]: { x: Math.round(x), y: Math.round(y) } }));
+        };
+        const up = () => setDragNode(null);
+        window.addEventListener('mousemove', move);
+        window.addEventListener('mouseup', up);
+        return () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+      }, [dragNode, setEventPositions]);
       const pasteEvent = (clip) => {
         if (!clip || typeof clip !== 'object') return;
         if (Array.isArray(clip.effects) && form) {
@@ -4056,7 +4707,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'eu4w-muted' }, t('event.redHint')),
         ),
         h('div', { className: 'eu4w-split' },
-          h('div', { className: 'eu4w-canvas', style: { height: 540 } },
+          h('div', { className: 'eu4w-canvas', ref: eventCanvasRef, style: { height: 540 } },
             kept.length === 0
               ? h('div', { className: 'eu4w-muted', style: { padding: 18 } }, t('event.empty'))
               : h('div', { style: { position: 'relative', width, height } },
@@ -4077,8 +4728,22 @@ window.__ModuleLoader__.load({
                 ),
                 ...kept.map((n) => {
                   const p = positions.get(n.id) || { x: 0, y: 0 };
-                  const cls = 'eu4w-node' + (selected?.id === n.id ? ' sel' : '') + (predecessors.has(n.id) ? ' pre' : '') + (successors.has(n.id) ? ' suc' : '') + (n.kind === 'decision' ? ' decision' : '');
-                  return h('div', { key: n.id, className: cls, style: { left: p.x, top: p.y, width: 180 }, onClick: () => { setIsNew(false); setSelected(n); } },
+                  const cls = 'eu4w-node' + (selected?.id === n.id ? ' sel' : '') + (predecessors.has(n.id) ? ' pre' : '') + (successors.has(n.id) ? ' suc' : '') + (n.kind === 'decision' ? ' decision' : '') + (dragNode?.id === n.id ? ' dragging' : '');
+                  return h('div', {
+                    key: n.id, className: cls, style: { left: p.x, top: p.y, width: 180 },
+                    onMouseDown: (e) => {
+                      if (e.button !== 0 || e.target.tagName === 'BUTTON') return;
+                      const rect = eventCanvasRef.current?.getBoundingClientRect();
+                      if (!rect) return;
+                      setDragNode({
+                        id: n.id,
+                        dx: e.clientX - rect.left + (eventCanvasRef.current?.scrollLeft || 0) - p.x,
+                        dy: e.clientY - rect.top + (eventCanvasRef.current?.scrollTop || 0) - p.y,
+                      });
+                      setSelected(n);
+                    },
+                    onClick: () => { if (!n.isNew) setIsNew(false); setSelected(n); },
+                  },
                     h('h4', null, n.id),
                     h('p', null, `${categoryLabel(n.kind)} · ${n.source}${n.special ? ' · ' + t('category.DHE') : ''}`),
                     h('p', { style: { color: n.edges.some((e) => e.missing) ? '#ff7b72' : undefined } }, n.edges.some((e) => e.missing) ? t('event.hasMissing') : t('event.outEdgeCount', { count: n.edges.length })),
@@ -4171,8 +4836,80 @@ window.__ModuleLoader__.load({
                     t('event.major'),
                   ),
                 ),
+                h('div', { className: 'eu4w-card' },
+                  h('h3', null, 'MTTH 概率触发'),
+                  h('div', { className: 'eu4w-row' },
+                    h('label', { className: 'eu4w-check' },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: form.isTriggeredOnly === true || form.triggerMode === 'startup',
+                        disabled: form.triggerMode === 'startup',
+                        onChange: (e) => setForm((prev) => (prev ? {
+                          ...prev,
+                          isTriggeredOnly: e.target.checked,
+                          mtthMonths: e.target.checked ? 0 : prev.mtthMonths,
+                        } : prev)),
+                      }),
+                      '仅被其他脚本触发 (is_triggered_only = yes)',
+                    ),
+                  ),
+                  h('div', { className: 'eu4w-row' },
+                    h('span', { className: 'eu4w-muted' }, '平均触发时间（月）'),
+                    h('input', {
+                      className: 'eu4w-input', type: 'number', min: 0, step: 1, style: { width: 110 },
+                      value: form.mtthMonths ?? 0,
+                      disabled: form.isTriggeredOnly === true || form.triggerMode === 'startup',
+                      onChange: (e) => setForm((prev) => (prev ? {
+                        ...prev,
+                        mtthMonths: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                        isTriggeredOnly: false,
+                      } : prev)),
+                    }),
+                    h('span', { className: 'eu4w-muted' }, '个月'),
+                  ),
+                  h('div', {
+                    className: form.isTriggeredOnly === true || form.triggerMode === 'startup' ? 'eu4w-warn' : 'eu4w-muted',
+                  }, form.isTriggeredOnly === true || form.triggerMode === 'startup'
+                    ? '当前是 is_triggered_only = yes：不能再写 mean_time_to_happen（两者互斥）。'
+                    : 'MTTH 大于 0 时写 mean_time_to_happen = { months = N }；设为 0 则不写 MTTH。'),
+                ),
+                h('div', { className: 'eu4w-card' },
+                  h('h3', null, '后续触发事件（事件链）'),
+                  h('div', { className: 'eu4w-muted' }, '可指定在事件 immediate 或某个 option 被点击后，延迟触发目标事件。'),
+                  ...(form.trigger_events || []).map((row, index) => h('div', { className: 'eu4w-row', key: index },
+                    h('input', {
+                      className: 'eu4w-input', style: { width: 180 }, placeholder: '目标事件 ID，如 my_mod.2',
+                      value: row.target_id || '',
+                      onChange: (e) => updateTriggerEvent(index, { target_id: e.target.value }),
+                    }),
+                    h('input', {
+                      className: 'eu4w-input', type: 'number', min: 0, step: 1, style: { width: 80 },
+                      value: row.days ?? 0,
+                      onChange: (e) => updateTriggerEvent(index, { days: Math.max(0, Math.round(Number(e.target.value) || 0)) }),
+                    }),
+                    h('span', { className: 'eu4w-muted' }, '天'),
+                    h('select', {
+                      className: 'eu4w-select', value: row.trigger_context === 'immediate' ? 'immediate' : 'option',
+                      onChange: (e) => updateTriggerEvent(index, {
+                        trigger_context: e.target.value,
+                        option_index: e.target.value === 'immediate' ? null : (row.option_index ?? 0),
+                      }),
+                    },
+                      h('option', { value: 'immediate' }, 'immediate 事件发生时'),
+                      h('option', { value: 'option' }, 'option 点击后'),
+                    ),
+                    row.trigger_context === 'immediate' ? null : h('select', {
+                      className: 'eu4w-select',
+                      value: String(row.option_index ?? 0),
+                      onChange: (e) => updateTriggerEvent(index, { option_index: Number(e.target.value) }),
+                    }, ...(form.options || []).map((_, optionIndex) => h('option', { key: optionIndex, value: String(optionIndex) }, `第 ${optionIndex + 1} 个 option`))),
+                    h('button', { className: 'eu4w-btn danger', onClick: () => removeTriggerEvent(index) }, '删除'),
+                  )),
+                  h('button', { className: 'eu4w-btn', onClick: addTriggerEvent }, '加后续事件'),
+                ),
                 h('h4', null, t('label.trigger')),
                 h(ConditionRows, { rows: form.conditions || [], onChange: (rows) => setField('conditions', rows) }),
+                h(LogicPreview, { conditions: form.conditions || [], effects: (form.options || []).flatMap((option) => option.effects || []) }),
                 h('h4', null, t('event.options')),
                 ...(form.options || []).map((option, index) => h('div', { className: 'eu4w-card', key: index },
                   h('div', { className: 'eu4w-row' },
@@ -4182,7 +4919,7 @@ window.__ModuleLoader__.load({
                     }),
                     h('button', { className: 'eu4w-btn danger', onClick: () => removeOption(index) }, t('event.deleteOption')),
                   ),
-                  h(EffectRows, { rows: option.effects || [], onChange: (rows) => setOption(index, { effects: rows }) }),
+                  h(EffectRows, { rows: option.effects || [], onChange: (rows) => setOption(index, { effects: rows }), conditionSource: () => form.conditions || [] }),
                 )),
                 h('div', { className: 'eu4w-row' },
                   h('button', { className: 'eu4w-btn', onClick: addOption }, t('btn.add_option')),
@@ -4417,8 +5154,13 @@ window.__ModuleLoader__.load({
       const { t } = useLocale();
       const { activeTag } = useTagContext();
       const { enqueue } = useQueue();
+      const hideVanilla = useVanillaIsolation();
       const [form, setForm] = useFormState('decisionForm', null);
       const [items, setItems] = useState([]);
+      const visibleItems = useMemo(
+        () => (hideVanilla ? items.filter((item) => item.source !== 'vanilla') : items),
+        [items, hideVanilla],
+      );
       const [msg, setMsg] = useState('');
       const [tagOnly, setTagOnly] = useState(Boolean(activeTag));
       const [loadedId, setLoadedId] = useState('');
@@ -4467,6 +5209,7 @@ window.__ModuleLoader__.load({
           allow: item.allow || [],
           effects: item.effects || [],
           ai_will_do: String(item.ai_will_do ?? 1),
+          source: item.source === 'vanilla' ? 'vanilla' : 'mod',
           localisationFile: 'localisation/zz_eu4_workbench_decisions_l_simp_chinese.yml',
         });
         setMsg(''); setAiPrompt(''); setAiMessage('');
@@ -4489,7 +5232,7 @@ window.__ModuleLoader__.load({
             action: loadedId ? 'modify' : 'create',
             targetId: config.id,
             targetFile: form.file,
-            data: { ...config, file: form.file, icon: form.icon || '', localisationFile: form.localisationFile },
+            data: { ...config, file: form.file, icon: form.icon || '', source: form.source === 'vanilla' ? 'vanilla' : 'mod', localisationFile: form.localisationFile },
           });
           setMsg(t('queue.added', { count: result.count || 1 }));
           setLoadedId(config.id);
@@ -4533,7 +5276,7 @@ window.__ModuleLoader__.load({
           ),
           h('button', { className: 'eu4w-btn', onClick: load }, t('decision.reload')),
           h('button', { className: 'eu4w-btn primary', onClick: newDecision }, t('decision.new')),
-          h('span', { className: 'eu4w-muted' }, t('decision.count', { count: items.length })),
+          h('span', { className: 'eu4w-muted' }, t('decision.count', { count: visibleItems.length })),
           msg ? h('span', { className: 'eu4w-muted' }, msg) : null,
         ),
         items.length
@@ -4567,7 +5310,8 @@ window.__ModuleLoader__.load({
           h('div', { className: 'eu4w-muted' }, t('decision.allowHint')),
           h(ConditionRows, { rows: form.allow || [], onChange: (rows) => setField('allow', rows) }),
           h('h4', null, t('decision.effects')),
-          h(EffectRows, { rows: form.effects || [], onChange: (rows) => setField('effects', rows) }),
+          h(EffectRows, { rows: form.effects || [], onChange: (rows) => setField('effects', rows), conditionSource: () => form.potential || [] }),
+          h(LogicPreview, { conditions: [...(form.potential || []), ...(form.allow || [])], effects: form.effects || [] }),
           h('div', { className: 'eu4w-row' },
             h('button', { className: 'eu4w-btn primary', onClick: queueDecision }, t('queue.add')),
             h('button', { className: 'eu4w-btn', onClick: buildPrompt }, t('ai.build')),
@@ -4808,33 +5552,98 @@ window.__ModuleLoader__.load({
           setResult(d); setErr('');
         } catch (e) { setErr(String(e.message || e)); }
       };
-      return h('div', { className: 'eu4w-split' },
-        h('div', { className: 'eu4w-col' },
-          h('div', { className: 'eu4w-row' },
-            h('select', { className: 'eu4w-select', value: scope, onChange: (e) => setScope(e.target.value) },
-              h('option', { value: '' }, t('validate.scopeAuto')),
-              h('option', { value: 'country' }, 'country'),
-              h('option', { value: 'province' }, 'province'),
-              h('option', { value: 'trade_node' }, 'trade_node'),
+        const [logDir, setLogDir] = useState('');
+        const [tail, setTail] = useState('0');
+        const [crash, setCrash] = useState(null);
+        const [braces, setBraces] = useState(null);
+        const [busy, setBusy] = useState('');
+
+        const readLogs = async () => {
+          setBusy('logs');
+          try {
+            const d = await api('/crash/logs', { method: 'POST', body: JSON.stringify({ logDir: logDir || undefined, tail: Number(tail) || 0 }) });
+            setCrash(d);
+            if (d && d.defaultLogDir && !logDir) setLogDir(d.defaultLogDir);
+            setErr('');
+          } catch (e) { setErr(String(e.message || e)); }
+          finally { setBusy(''); }
+        };
+        const runBraces = async () => {
+          setBusy('braces');
+          try { setBraces(await api('/crash/braces', { method: 'POST', body: '{}' })); setErr(''); }
+          catch (e) { setErr(String(e.message || e)); }
+          finally { setBusy(''); }
+        };
+        const severityClass = (s) => (s === 'error' ? 'eu4w-issue error' : 'eu4w-issue info');
+
+        return h('div', { className: 'eu4w-col' },
+          h('div', { className: 'eu4w-split' },
+            h('div', { className: 'eu4w-col' },
+              h('div', { className: 'eu4w-row' },
+                h('select', { className: 'eu4w-select', value: scope, onChange: (e) => setScope(e.target.value) },
+                  h('option', { value: '' }, t('validate.scopeAuto')),
+                  h('option', { value: 'country' }, 'country'),
+                  h('option', { value: 'province' }, 'province'),
+                  h('option', { value: 'trade_node' }, 'trade_node'),
+                ),
+                h('button', { className: 'eu4w-btn primary', onClick: run }, t('validate.run')),
+                h('button', { className: 'eu4w-btn', onClick: () => setScript('province_event = {\n\tid = test.2\n\timmediate = {\n\t\tadd_prestige = 10\n\t}\n}') }, t('validate.insertError')),
+              ),
+              h('textarea', { className: 'eu4w-area', rows: 20, value: script, onChange: (e) => setScript(e.target.value), spellCheck: false }),
             ),
-            h('button', { className: 'eu4w-btn primary', onClick: run }, t('validate.run')),
-            h('button', { className: 'eu4w-btn', onClick: () => setScript('province_event = {\n\tid = test.2\n\timmediate = {\n\t\tadd_prestige = 10\n\t}\n}') }, t('validate.insertError')),
+            h('div', { className: 'eu4w-col' },
+              h('div', { className: 'eu4w-card' },
+                h('h3', null, result ? result.summary : t('validate.result')),
+                result ? h('div', { className: 'eu4w-col' },
+                  ...result.issues.map((i, idx) => h('div', { key: idx, className: 'eu4w-issue ' + i.severity },
+                    h('b', null, `${i.code}${i.line ? ' · ' + t('validate.line', { line: i.line }) : ''}`),
+                    h('p', null, localizeIssue(i)),
+                  )),
+                  result.loc ? h('p', { className: 'eu4w-muted' }, t('validate.locCheck', { keys: result.loc.keys.length, missing: result.loc.missing.length })) : null,
+                ) : h('div', { className: 'eu4w-muted' }, t('validate.noResult')),
+              ),
+            ),
           ),
-          h('textarea', { className: 'eu4w-area', rows: 20, value: script, onChange: (e) => setScript(e.target.value), spellCheck: false }),
-        ),
-        h('div', { className: 'eu4w-col' },
           h('div', { className: 'eu4w-card' },
-            h('h3', null, result ? result.summary : t('validate.result')),
-            result ? h('div', { className: 'eu4w-col' },
-              ...result.issues.map((i, idx) => h('div', { key: idx, className: 'eu4w-issue ' + i.severity },
-                h('b', null, `${i.code}${i.line ? ' · ' + t('validate.line', { line: i.line }) : ''}`),
-                h('p', null, localizeIssue(i)),
-              )),
-              result.loc ? h('p', { className: 'eu4w-muted' }, t('validate.locCheck', { keys: result.loc.keys.length, missing: result.loc.missing.length })) : null,
-            ) : h('div', { className: 'eu4w-muted' }, t('validate.noResult')),
+            h('h3', null, t('crash.title')),
+            h('div', { className: 'eu4w-row' },
+              h('input', {
+                className: 'eu4w-input', placeholder: t('crash.logDir'), value: logDir,
+                onChange: (e) => setLogDir(e.target.value), spellCheck: false,
+              }),
+              h('input', {
+                className: 'eu4w-input', style: { width: '8rem' }, value: tail,
+                title: t('crash.tailHint'), onChange: (e) => setTail(e.target.value),
+              }),
+              h('button', { className: 'eu4w-btn primary', disabled: busy !== '', onClick: readLogs },
+                busy === 'logs' ? t('crash.reading') : t('crash.readLogs')),
+              h('button', { className: 'eu4w-btn', disabled: busy !== '', onClick: runBraces },
+                busy === 'braces' ? t('crash.braceRunning') : t('crash.checkBraces')),
+            ),
+            crash ? h('div', { className: 'eu4w-col' },
+              crash.exists === false
+                ? h('p', { className: 'eu4w-err' }, t('crash.logMissing', { dir: crash.logDir }))
+                : h('div', { className: 'eu4w-col' },
+                  h('p', { className: 'eu4w-muted' },
+                    `${crash.logDir} · ` + (crash.items.length
+                      ? t('crash.errors', { n: crash.items.filter((i) => i.severity === 'error').length })
+                      : t('crash.noError'))),
+                  ...crash.items.map((it, idx) => h('div', { key: idx, className: severityClass(it.severity) },
+                    h('b', null, `${it.severity === 'error' ? 'ERROR' : 'INFO'}${it.mod ? ' · ' + t('crash.modTag') : ''}${it.count > 1 ? ' ×' + it.count : ''}`),
+                    h('p', null, it.message),
+                    it.hint ? h('p', { className: 'eu4w-muted' }, it.hint) : null,
+                  )),
+                )
+            ) : null,
+            braces ? h('div', { className: 'eu4w-col' },
+              braces.bad.length
+                ? h('p', { className: 'eu4w-err' }, t('crash.bracesBad', { n: braces.bad.length }))
+                : h('p', { className: 'eu4w-ok' }, t('crash.bracesOk', { n: braces.scanned })),
+              ...braces.bad.map((b, idx) => h('p', { key: idx, className: 'eu4w-issue error' },
+                `${b.file} · { = ${b.open} · } = ${b.close}`)),
+            ) : null,
           ),
-        ),
-      );
+        );
     }
 
     function ToolsTab({ setErr }) {
@@ -4903,7 +5712,7 @@ window.__ModuleLoader__.load({
         const template = CLIENT_MESSAGES[key] || key;
         return params ? fillParams(template, params) : template;
       };
-      const tabs = { ProvinceTab, MapTab, BatchTab, EventsTab, DecisionsTab, DiplomacyTab, MissionsTab, IdeasTab, ValidateTab, MechanicTab };
+      const tabs = { ProvinceTab, MapTab, BatchTab, EventsTab, DecisionsTab, BookmarkTab, DiplomacyTab, MissionsTab, IdeasTab, ValidateTab, MechanicTab };
       const component = tabs[name];
       if (!component) throw new Error('unknown tab: ' + name);
       const defaults = {
@@ -4915,7 +5724,8 @@ window.__ModuleLoader__.load({
       const withTag = React.createElement(TagContext.Provider, { value: { activeTag: overrides.activeTag || '', setActiveTag: noop } }, element);
       const withClipboard = React.createElement(ClipboardContext.Provider, { value: { register: () => () => {} } }, withTag);
       const withQueue = React.createElement(QueueContext.Provider, { value: { queue: [], count: 0, enqueue: noop, refresh: noop } }, withClipboard);
-      const withDictionary = React.createElement(DictionaryContext.Provider, { value: dictionary }, withQueue);
+      const withIsolation = React.createElement(VanillaIsolationContext.Provider, { value: overrides.hideVanilla !== false }, withQueue);
+      const withDictionary = React.createElement(DictionaryContext.Provider, { value: dictionary }, withIsolation);
       const withLocale = React.createElement(LocaleContext.Provider, { value: { t, reload: noop } }, withDictionary);
       return ReactDOMServer.renderToStaticMarkup(withLocale);
     }
@@ -4930,7 +5740,10 @@ window.__ModuleLoader__.load({
         filterModifierTree, modifierLabelFrom, ModifierTreeSelector,
         filterEventCatalog, eventCatalogLabel, EventSelect,
         durationPartDays, durationToNative, durationSplit, normalizePayloadEffects, effectiveTargetTag, syncProvinceController,
-        decisionConfigOf, DecisionsTab, DiplomacyTab, DIPLOMACY_RELATIONS, diplomacyValidation, conditionPlaceholder, conditionPayload, conditionPayloads,
+        decisionConfigOf, DecisionsTab, BookmarkTab, normalizeIdeaId, DiplomacyTab, DIPLOMACY_RELATIONS, diplomacyValidation, conditionPlaceholder, conditionPayload, conditionPayloads,
+        conditionTree, conditionText, effectText, LogicPreview, filterOptionsByScope, useScopeFilteredOptions, countryQueuePayload,
+        MISSION_GRID_SIZE, snapMissionCoordinate, missionPositionOf, stripSourceTags, missionNodePayload,
+        WORKSPACE_KEY, EMERGENCY_KEY, withUtf8Bom, writeWorkspace, readWorkspace, clearWorkspace,
         AutoTextArea, clampTextareaHeight, insertYmlTool, readbackLabel, NeighborPicker, Panel,
       },
       apply(ctx) {

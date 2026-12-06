@@ -11,8 +11,11 @@ import { Workbench, provinceLabel } from './engine.js';
 import { buildAIPayload, buildEventPreview } from './ai.js';
 import { buildNL2JSONPayload, localParse, buildRawPreview } from './nl2code.js';
 import { buildBatchPrompt } from './batch.js';
+import { runChangePipeline, openAIAdapterFromEnv } from './pipeline.js';
+import { TRIGGER_SCHEMA, EFFECT_SCHEMA } from './script-schema.js';
 import { GUI_ANCHORS, GUI_VISIBILITIES, TRIGGER_OPTIONS, EFFECT_OPTIONS, MODIFIER_OPTIONS, MODIFIER_TREE, MODIFIER_CATEGORIES, CATEGORY_OPTIONS, PROVINCE_FIELD_OPTIONS, COUNTRY_FIELD_OPTIONS, TECH_GROUP_OPTIONS, GOVERNMENT_OPTIONS, RELIGION_OPTIONS, CULTURE_OPTIONS, CULTURE_GROUPS } from './eu4-dictionary.js';
 import { UI_DEFAULT_LOCALE, uiMessages } from './ui-locales.js';
+import { readLatestErrors, auditBraces, defaultLogDir } from './crash-triage.js';
 
 const PREFIX = '/eu4-workbench';
 
@@ -31,8 +34,9 @@ function provincePromptOptions(wb: Workbench) {
 }
 
 /** Batch options: province hints + the absolute Mod/vanilla roots (path guard). */
-function batchOptions(wb: Workbench) {
+function batchOptions(wb: Workbench, isOverhaulMode = false) {
   return {
+    isOverhaulMode: isOverhaulMode === true,
     ...provincePromptOptions(wb),
     modRoot: wb.modRoot() || '',
     eu4Root: wb.state.eu4Root || '',
@@ -207,6 +211,11 @@ export function createHandler(wb: Workbench) {
           const items = wb.listChanges();
           return json(res, 200, { ok: true, data: { items, count: items.length } });
         }
+        if (sub === '/api/eu4/schema') {
+          const kind = url.searchParams.get('kind') === 'effect' ? 'effect' : 'trigger';
+          const data = kind === 'effect' ? EFFECT_SCHEMA : TRIGGER_SCHEMA;
+          return json(res, 200, { ok: true, data: { kind, items: data, total: data.length } });
+        }
         if (sub === '/api/eu4/options') {          return json(res, 200, {
             ok: true,
             data: {
@@ -230,6 +239,10 @@ export function createHandler(wb: Workbench) {
         if (sub === '/api/history/province') {
           const data = await wb.provinceHistoryFile(Number(url.searchParams.get('id')), url.searchParams.get('name') || undefined);
           return json(res, data.error ? 400 : 200, data.error ? { ok: false, error: data.error } : { ok: true, data });
+        }
+        if (sub === '/api/country/tags') {
+          const data = await wb.countryTags();
+          return json(res, 200, { ok: true, data: { items: data, total: data.length } });
         }
         if (sub === '/api/history/country') {
           const data = await wb.countryHistoryFile(url.searchParams.get('tag') || '');
@@ -287,6 +300,33 @@ export function createHandler(wb: Workbench) {
       }
       if (req.method !== 'POST') return fail(res, 405, 'method not allowed');
       const body = await readBody(req);
+      if (sub === '/api/bookmark/apply') {
+        try {
+          const result = await wb.applyBookmark({
+            id: String(body.id || ''),
+            display_name: String(body.display_name || ''),
+            description: String(body.description || ''),
+            date: String(body.date || ''),
+            countries: Array.isArray(body.countries) ? body.countries.map((tag: any) => String(tag).toUpperCase()) : [],
+            easyCountry: body.easy_country ? String(body.easy_country).toUpperCase() : '',
+          });
+          return json(res, result.error ? 400 : 200, result.error ? { ok: false, error: result.error, data: result } : { ok: true, data: result });
+        } catch (e: any) {
+          return json(res, 500, { ok: false, error: e && e.message ? e.message : String(e) });
+        }
+      }
+      if (sub === '/api/country/name') {
+        try {
+          const result = await wb.applyCountryName({
+            tag: String(body.tag || ''),
+            name: String(body.name || ''),
+            nameZh: String(body.nameZh || ''),
+          });
+          return json(res, result.error ? 400 : 200, result.error ? { ok: false, error: result.error } : { ok: true, data: result });
+        } catch (e: any) {
+          return json(res, 500, { ok: false, error: e && e.message ? e.message : String(e) });
+        }
+      }
       if (sub === '/api/workspace') {
         wb.setRoots(String(body.eu4Root || '').trim() || undefined, String(body.modDir || '').trim() || undefined);
         if (body.selectedMod !== undefined) {
@@ -311,6 +351,10 @@ export function createHandler(wb: Workbench) {
         const result = wb.setStartDate(String(body.date || ''));
         return result.ok ? json(res, 200, { ok: true, data: result }) : json(res, 400, { ok: false, error: result.error });
       }
+      if (sub === '/api/override') {
+        const data = await wb.overrideVanillaFile(String(body.file || ''));
+        return json(res, data.ok ? 200 : 400, data.ok ? { ok: true, data } : { ok: false, error: data.error });
+      }
       if (sub === '/api/reindex') {
         wb.reindex();
         return json(res, 200, { ok: true, data: wb.summary() });
@@ -322,6 +366,14 @@ export function createHandler(wb: Workbench) {
           data.issues.push({ severity: 'warning', code: 'MISSING_LOC', message: `缺失 localisation: ${loc.missing.join(', ')}` });
         }
         return json(res, 200, { ok: true, data: { ...data, loc } });
+      }
+      if (sub === '/api/crash/logs') {
+        const data = readLatestErrors({ logDir: body && body.logDir ? String(body.logDir) : undefined, tail: Number(body && body.tail) || 0 });
+        return json(res, 200, { ok: true, data: { ...data, defaultLogDir: defaultLogDir() } });
+      }
+      if (sub === '/api/crash/braces') {
+        const data = auditBraces({ root: wb.modRoot() || '' });
+        return json(res, 200, { ok: true, data });
       }
       if (sub === '/api/loc') {
         return json(res, 200, { ok: true, data: wb.checkLocKeys(String(body.script || '')) });
@@ -433,7 +485,7 @@ export function createHandler(wb: Workbench) {
         if (!modCheck.ok) return json(res, 409, { ok: false, error: modCheck.message, data: modCheck });
         try {
           logBatchTargets(wb, 'queue/build');
-          const result = buildBatchPrompt(wb.listChanges(), batchOptions(wb));
+          const result = buildBatchPrompt(wb.listChanges(), batchOptions(wb, body.isOverhaulMode === true));
           return json(res, 200, { ok: true, data: result });
         } catch (e: any) {
           return json(res, 400, { ok: false, error: e && e.message ? e.message : String(e) });
@@ -453,6 +505,33 @@ export function createHandler(wb: Workbench) {
             meta: result.meta,
           });
           return json(res, 200, { ok: true, data: { pending, prompt: result.prompt, meta: result.meta } });
+        } catch (e: any) {
+          return json(res, 400, { ok: false, error: e && e.message ? e.message : String(e) });
+        }
+      }
+      if (sub === '/api/queue/apply') {
+        const modCheck = wb.verifyModDirectory();
+        if (!modCheck.ok) return json(res, 409, { ok: false, error: modCheck.message, data: modCheck });
+        const ai = openAIAdapterFromEnv();
+        if (!ai) {
+          return json(res, 501, {
+            ok: false,
+            error: 'AI adapter is not configured. Set EU4W_AI_ENDPOINT/EU4W_AI_KEY/EU4W_AI_MODEL, then retry the pipeline.',
+          });
+        }
+        try {
+          const options = batchOptions(wb, body.isOverhaulMode === true);
+          const results = await runChangePipeline(wb.listChanges(), {
+            modRoot: options.modRoot,
+            eu4Root: options.eu4Root,
+            activeLanguage: options.activeLanguage,
+            ai,
+          });
+          return json(res, results.every((row) => row.ok) ? 200 : 422, {
+            ok: results.every((row) => row.ok),
+            data: { results },
+            ...(results.some((row) => !row.ok) ? { error: 'some pipeline items failed' } : {}),
+          });
         } catch (e: any) {
           return json(res, 400, { ok: false, error: e && e.message ? e.message : String(e) });
         }

@@ -1,6 +1,6 @@
 {
   "name": "my-eu4-mod-workbench",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": false,
   "type": "module",
   "description": "EU4 Mod Workbench for DeepSeek Harness: script-doc facts, silent-failure validation, map/mission/event views, and explicit external-tool probing.",

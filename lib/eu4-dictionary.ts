@@ -31,6 +31,10 @@ export const GUI_VISIBILITIES = [
 export interface GameOption {
   value: string;
   label: string;
+  /** UI-only script scope metadata; stripped before AI JSON. */
+  scopes?: Array<'country' | 'province' | 'both' | 'script' | 'trade_node'>;
+  /** UI-only parameter editor type; stripped before AI JSON. */
+  param_type?: 'boolean' | 'integer' | 'float' | 'tag' | 'province' | 'date' | 'identifier' | 'string' | 'block';
   /** Chinese/pinyin/English search tokens; not shown in the UI. */
   keywords: string;
   /** Whether the numeric value is a percentage (0.05), a flat integer (5), or a raw decimal (0.1). */
@@ -38,6 +42,8 @@ export interface GameOption {
   /** `<category>.<group>` for tree grouping (modifiers only). */
   group?: string;
 }
+
+import { schemaMetaFor } from './script-schema.js';
 
 export type ModifierValueType = 'percentage' | 'integer' | 'decimal';
 
@@ -548,7 +554,7 @@ export const MODIFIER_TREE = MODIFIER_CATEGORIES.map((category) => ({
 }));
 
 
-export const TRIGGER_OPTIONS: GameOption[] = [
+const BASE_TRIGGER_OPTIONS: GameOption[] = [
   { value: 'owns', label: '拥有省份', keywords: 'yongyou shengfen owns province' },
   { value: 'controls', label: '控制省份', keywords: 'kongzhi shengfen controls controller province' },
   { value: 'any_neighbor_province', label: '拥有相邻省份', keywords: 'xianglin linju neighbor adjacent province' },
@@ -589,6 +595,11 @@ export const TRIGGER_OPTIONS: GameOption[] = [
   { value: 'exists', label: '国家存在', keywords: 'cunzai exists' },
   { value: 'custom', label: '自定义脚本', keywords: 'zidingyi custom script' },
 ];
+
+export const TRIGGER_OPTIONS: GameOption[] = BASE_TRIGGER_OPTIONS.map((option) => {
+  const meta = schemaMetaFor('trigger', option.value);
+  return meta ? { ...option, scopes: meta.scopes, param_type: meta.param_type } : option;
+});
 
 const BASE_EFFECT_OPTIONS: GameOption[] = [
   { value: 'add_prestige', label: '增加威望', keywords: 'zengjia weiwang prestige' },
@@ -632,10 +643,14 @@ const BASE_EFFECT_OPTIONS: GameOption[] = [
  * Effects use flat integer values (add_prestige = 20, add_stability = 1).
  * The `type` is part of the dictionary contract consumed by the UI converter.
  */
-export const EFFECT_OPTIONS: GameOption[] = BASE_EFFECT_OPTIONS.map((option) => ({
-  ...option,
-  type: 'integer' as const,
-}));
+export const EFFECT_OPTIONS: GameOption[] = BASE_EFFECT_OPTIONS.map((option) => {
+  const meta = schemaMetaFor('effect', option.value);
+  return {
+    ...option,
+    type: 'integer' as const,
+    ...(meta ? { scopes: meta.scopes, param_type: meta.param_type } : {}),
+  };
+});
 
 /* MODIFIER_OPTIONS / MODIFIER_TREE are defined above from MODIFIER_DEFS. */
 

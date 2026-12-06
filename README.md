@@ -160,7 +160,70 @@ UI **不再直接写任何 `.txt`**。原来的“校验并保存 / 校验并导
   ```
   历史文件绑定被吞掉时，on_startup 仍会在开局检查 Tag 并直接触发。回读会同时验证 history 与 on_actions，任一缺失即红字。
 
-### 条件构建器（Trigger）
+### 原版内容隔离与覆盖保护
+
+- 顶部开关 **「仅隐藏原版视图（不改动底层文件）」** 默认开启，状态保存在 `hideVanilla` / `isIsolateMod` / `ui.vanillaIsolation`，随工作区快照持久化。
+- **数据层永远全量加载原版 + Mod**：事件图、事件选择器、决议、任务、理念都从同一个全量缓存读取，并为每条数据打 `source: "vanilla" | "mod"` 标签；`only_mod` 不再参与 UI 数据请求。
+- `hideVanilla` 只用于 Computed 视图过滤，过滤条件为 `source !== "vanilla"`（未知来源保留），因此不会误伤 Mod 新增任务；事件图统计按视图数量显示。
+- `source` 是 UI-only 字段，`stripSourceTags()` 在进入统合队列/AI Payload 前递归剥离。
+- AI 工具 `query_events_by_category` / `eu4_event_graph` 仍支持 `only_mod`，用于 AI 主动查询“我的 Mod 内容”。
+- **安全覆盖**：隔离关闭时点击原版事件会弹窗拦截。确认后 `POST /api/override` 把原版文件**完整复制**到 Mod 同相对路径（`events/…`、`missions/…`、`decisions/…`、`common/ideas/…`、`history/countries/…`），后续只改 Mod 副本；接口拒绝 `..` 与 Mod 外路径，原版文件保持只读。
+- 覆盖后的 Mod 节点会显示「已覆盖」标记；删除 Mod 覆盖文件即可恢复原版行为。
+
+## 脚本 Schema、作用域与分类
+
+- `lib/script-schema.ts` 直接读取 `docs-data.json`（游戏自身 `script_docs` 导出），生成 **878 条 Trigger + 668 条 Effect** 的 `{ scopes, param_type, block, signature }` 元数据；`GET /api/eu4/schema?kind=trigger|effect` 返回全量。
+- `GameOption` 增加 `scopes` / `param_type`（仅 UI 过滤）；`conditionPayload()` / `stripSchemaMeta()` 在入队前剥离元数据，AI JSON 只保留原生 Key/value。
+- `useScopeFilteredOptions(options, scope)` 按当前脚本作用域（country / province / both）过滤下拉；条件/效果构建器已接入 `ScriptScopeContext`（默认 country）。
+- 事件类型枚举 `country / province / global_major`，调度枚举 `mtth / triggered_only / on_action / fire_only_once`；事件表单提供国家/省份/新闻类型选择，`major` 继续由复选框控制。
+- 任务节点支持 `generic = yes`；任务坐标沿用 EU4 语义：`position.x` = 行、`position.y` = 列（前端画布仍用屏幕 x/y，队列写整数）。
+- 决议分类枚举 `formation / civic / cultural / colonial / government / unique`；`only_once` / `major` 作为结构字段（UI 按类别预填模板的扩展点）。
+- 字典扩充策略：以 `docs-data.json` 为 Key 全集，用 TSV/JSON 翻译表批量补 `key → 中文名`，再按 `signature` 推导 `param_type`；未翻译 Key 保留英文仅用于高级模式，不进入普通下拉。
+
+## 君主姓 / 名
+
+- 国家管理的君主输入拆为「君主名（名）」与「君主姓（姓/王朝）」；队列 JSON 写 `add_monarch: { name, dynasty }`。
+- `.txt` 生成 `monarch = { name = "Jan" dynasty = "z Podebrad" ... }`；`name` 是名，`dynasty` 是姓/王朝。
+
+## 剧本编辑器与幸运国
+
+- 新增「剧本」标签：英文 ID、中文显示名/描述、开局日期、推荐国家多选；写入 `common/bookmarks/zz_eu4_workbench_bookmarks.txt` 与带 BOM 的 `.yml`。
+- 原版格式是 `bookmark = { name = "id_name" desc = "id_desc" date = Y.M.D country = TAG ... }`；推荐国家用 `country = TAG`，不是 `[TAG] = { ... }`。
+- 国家管理增加「设为幸运国」：队列 JSON `is_lucky: true`，Prompt 强令写入 `add_country_modifier = { name = "lucky_nation" duration = -1 }`（永久）。
+- 剧本日期必须匹配用户设定；不存在的 Tag 由本地 `country_tags` 校验并拦截。
+
+## 国家名称中英分离
+
+- 点击「应用名称到游戏内容」会直接、确定性地写入：`history/countries/*.txt` 的英文 `name` + 中文 `.yml`（`zz_eu4_workbench_l_simp_chinese.yml` 与当前游戏语言文件，均带 BOM）。不再依赖 AI 解释。
+
+- 国家管理“修改现有 Tag”面板拆为「国家名称 (英文 Key)」与「国家名称 (中文本地化)」；读取原版 Tag 时自动用本地化 key 填充中文。
+- 队列 Payload 严格拆分：`target_tag` + `script_data.name`（英文）+ `localization_data.{TAG}`（中文）。
+- `.txt` 的 `name` 只允许英文；中文只写入 `.yml`（UTF-8 BOM），批量 Prompt 会强制校验。
+
+## 事件链与 MTTH
+
+- 事件表单新增「MTTH 概率触发」：`mtthMonths > 0` 生成 `mean_time_to_happen = { months = N }`；`isTriggeredOnly` / startup 生成 `is_triggered_only = yes`，两者互斥，UI 会禁用并提示。
+- 「后续触发事件（事件链）」支持动态添加目标事件 ID、延迟天数、触发时机（`immediate` / `option`）与 option 序号。
+- 纯 JSON：`trigger_events: [{ target_id, days, trigger_context, option_index }]`；代码生成时 `immediate` 进入事件级 immediate，`option` 进入对应 option，`trigger_events` 元数据不会写入 .txt。
+- AI Prompt / buildBatchAIPayload 强令校验 MTTH 与 triggered-only 互斥，以及事件链插入位置。
+
+## 递归条件 / 效果构建器
+
+- 条件支持 **AND / OR / NOT** 无限层级折叠树（深度上限 32，仅防滥用），每行可上移/下移/删除；逻辑组可折叠。
+- 效果支持 **IF 条件块**：`if = { limit = { ... } ...then... }`，limit 复用条件树，then 递归复用效果树；`把当前条件复制为 IF limit` 一键把条件树转成 limit。
+- 表单按 Key 动态渲染：省份条件用省份搜索、TAG/年份动态提示、效果数值用数字输入；修正/事件等复杂效果保留专用参数面板。
+- 预览区实时生成中文逻辑说明，例如“拥有全局变量 = my_flag，且【不是】是神圣罗马帝国皇帝”。
+- 事件/任务 Payload 同时输出 `conditions`（意图）与 `condition_tree`（纯 Clausewitz 镜像，如 `{"AND":[{"has_global_flag":"test"},{"NOT":{"is_emperor":true}}]}`）；AI 按 `conditions`/`if` 组装脚本。
+- `buildRawPreview` 与批量 Prompt 支持 `if`，不会压平成单条效果。
+
+## 任务树画布坐标对齐
+
+- 画布默认 **100×100 网格**；拖拽结束按 `Math.round(x/100)*100` 吸附，节点坐标始终为整数。
+- 节点属性面板提供「横坐标 (X) / 纵坐标 (Y)」数字输入、「重置至原点 (0,0)」「吸附到 100 网格」；修改后画布实时联动。
+- 键盘方向键微调：普通 10 单位，`Shift` + 方向键 100 单位（吸附到下一格）；输入框/文本域聚焦时不拦截方向键。
+- 任务 Payload 每个节点带 `position: { x, y }`（整数）以及队列兼容的 `data: { title, position }`；AI 生成 `position = { x = 100 y = 200 }`，不会写 `data = { ... }`。
+
+## 条件构建器（Trigger）
 
 - `owns`（拥有省份）与 `controls`（控制省份）是两个独立选项，标签分别是「拥有省份」「控制省份」；选中后分别生成 `owns = <ID>` / `controls = <ID>`，**controls 绝不会被改写成 owns**。
 - 输入框提示随条件动态变化：省份条件 →「请输入省份 ID（如 2664）」；`tag` →「请输入 3 位字母 Tag（如 TBO）」；`year`/`is_year` →「请输入年份（如 1437）」；`has_country_flag` → flag 名。

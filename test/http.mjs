@@ -260,6 +260,10 @@ expect('ideas carry modifiers array', Array.isArray(ideaData.ideas?.[0]?.modifie
 expect('ideas values stay native', (ideaData.traditions || []).every((m) => typeof m.value === 'number' && Math.abs(m.value) <= 10), JSON.stringify(ideaData.traditions));
 
 /* Modifier catalogue: full Chinese dictionary plus the category tree. */
+const schemaData = await get('/api/eu4/schema?kind=trigger');
+expect('full trigger schema endpoint', schemaData.ok === true && schemaData.data.total > 800 && schemaData.data.items.some((item) => item.value === 'adm_power'), String(schemaData.data.total));
+const effectSchema = await get('/api/eu4/schema?kind=effect');
+expect('full effect schema endpoint', effectSchema.ok === true && effectSchema.data.total > 600 && effectSchema.data.items.some((item) => item.value === 'add_prestige'), String(effectSchema.data.total));
 const optionsData = await get('/api/eu4/options');
 expect('modifier catalogue is large', (optionsData.data.modifiers || []).length >= 300, String((optionsData.data.modifiers || []).length));
 expect('modifier tree has five categories', (optionsData.data.modifierTree || []).length === 5, String((optionsData.data.modifierTree || []).length));
@@ -301,6 +305,10 @@ expect('event catalogue chinese title', Boolean(bohEvent && bohEvent.title && /[
 expect('event catalogue shape', Boolean(bohEvent && bohEvent.kind === 'country_event' && bohEvent.source === 'vanilla' && bohEvent.titleKey === 'flavor_boh.1.t'));
 const refreshed = await get('/api/events/catalog?refresh=1');
 expect('event catalogue refresh', refreshed.ok === true && refreshed.data.total === eventCatalog.data.total, String(refreshed.data.total));
+const modOnlyCatalog = await get('/api/events/catalog?only_mod=1');
+expect('event catalogue full load (only_mod is view-only)', modOnlyCatalog.ok === true && modOnlyCatalog.data.total === eventCatalog.data.total, JSON.stringify({ full: eventCatalog.data.total, requested: modOnlyCatalog.data.total }));
+const modOnlyGraph = await get('/api/events?only_mod=1');
+expect('event graph full load (only_mod is view-only)', modOnlyGraph.ok === true && (modOnlyGraph.data.nodes || []).length > 1000, String((modOnlyGraph.data.nodes || []).length));
 const custom2 = await post('/api/dictionary/custom', { key: 'my_custom_effect', value: '测试效果' });
 const uiCustom = await get('/api/ui/locales');
 expect('quick-add dictionary visible', custom2.ok === true && uiCustom.data.messages['my_custom_effect'] === '测试效果', String(uiCustom.data.messages['my_custom_effect']));

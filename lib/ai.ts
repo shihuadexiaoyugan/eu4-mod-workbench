@@ -11,6 +11,7 @@
  * apply the change without guessing.
  */
 import { buildRawPreview } from './nl2code.js';
+import { LOCALISATION_PROMPT } from './localisation-rules.js';
 
 export type EditKind = 'event' | 'mission' | 'gui' | 'decision';
 export type EditAction = 'create' | 'update' | 'delete';
@@ -288,6 +289,7 @@ function eventPrompt(action: EditAction, data: EventFormData): AIPayloadResult {
     '```',
     '',
     '[Localisation contract]',
+    ...LOCALISATION_PROMPT.split('\n'),
     '- `title` must be exactly `' + titleKey + '` and `desc` exactly `' + descKey + '`, always double-quoted: `title = "' + titleKey + '"`, `desc = "' + descKey + '"`.',
     '- NEVER put Chinese text inside the event .txt file; the .txt only carries the keys above.',
     '- Forced Chinese file: `' + localisationFile + '` (create `localisation/` if missing). It MUST be UTF-8 with BOM (first bytes EF BB BF) and larger than 3 bytes; header `l_simp_chinese:`.',
@@ -351,11 +353,15 @@ function eventPrompt(action: EditAction, data: EventFormData): AIPayloadResult {
       ]
       : []),
     '[Field conventions]',
-    '- conditions: {type, op, value} intents; owns = province ownership (value is a province id), year/is_year = year, tag = country tag, has_country_flag = flag, religion = religion, government = government, has_regency = regency, legitimacy = legitimacy, any_neighbor_province = neighbor check (value is the province id; write `any_neighbor_province = { province_id = <id> }`), custom = raw script line.',
+    '- conditions: {condition, op, value} intents (legacy {type,...} is accepted); owns = province ownership (value is a province id), year/is_year = year, tag = country tag, has_country_flag = flag, religion = religion, government = government, has_regency = regency, legitimacy = legitimacy, any_neighbor_province = neighbor check (value is the province id; write `any_neighbor_province = { province_id = <id> }`), custom = raw script line.',
+    '- `condition_tree` is an extra pure Clausewitz mirror for validation only: never write it as a key or duplicate it in the event block; generate code from `conditions`.',
     '- conditions may be nested: {type: "AND" | "OR" | "NOT", children: [...]} is a logical block; preserve the nesting from the JSON.',
     '- Nodes with complex=true or raw are source-mode fallbacks: keep their raw text verbatim instead of reinterpreting it.',
     '- options[].effects: {effect, value, params} intents; simple effects use value; add_country_modifier uses params.name (English id), params.nameZh (Chinese display name), params.duration (pure integer days; 1 year = 365) and optional params.stats (native values, e.g. {land_morale: "0.2"}). When params.stats is present and params.newModifier is true, create/update `common/event_modifiers/<name>.txt` with one `<key> = <value>` line per stat and add `<name>:0 "<nameZh>"` to the mod localisation; when newModifier is false, only reference the existing modifier. `newModifier`/`nameZh`/`existing`/`years`/`daysText` are UI metadata: never write them into the event .txt.',
+    '- IF effects use {effect: "if", params: {limit: [condition intents], then: [effect intents]}}; write `if = { limit = { ... } ...then... }`, never a flat effect.',
     '- country_event / province_event / news_event: use params.id (event id string, e.g. "hus_event.1") and params.days (integer, default 0); write `country_event = { id = <id> days = <days> }`. Never write a bare number as the event id.',
+    '- MTTH and triggered-only are mutually exclusive: if `isTriggeredOnly === true` or `triggerMode === "startup"`, write `is_triggered_only = yes` and NEVER `mean_time_to_happen`; otherwise if `mtthMonths > 0`, write `mean_time_to_happen = { months = <integer> }`.',
+    '- trigger_events entries: `{target_id, days, trigger_context:"immediate"|"option", option_index}`. For `immediate`, put `country_event = { id = <target_id> days = <days> }` inside the event `immediate = { ... }` block. For `option`, put that event call inside the option at `option_index` (0-based). Keep days as an integer; never add a trigger_events key to the .txt.',
     '- Omit picture when empty. Do not change the event id unless payload.id differs from the target; then create a new event and keep the old one.',
     '',
     '[Output limit] max_tokens = 1000. Return only the changed EU4 block plus the required verification report; no restatement of this prompt.',
@@ -408,10 +414,15 @@ function missionPrompt(action: EditAction, data: MissionFormData): AIPayloadResu
     '[Field conventions]',
     '- id = mission key; slot = mission slot/icon; name/description are display text or localisation keys.',
     '- isNew=true marks a node to add; isNew=false/absent marks a node to update in place (replace only that block).',
+    '- generic=true means `generic = yes`: it can be replaced by a country/region-specific mission tree; keep the flag explicit.',
     '- required lists ids of other missions in the same tree; they must exist, cannot self-reference and must not form a cycle.',
+    '- Each node carries `position: { x, y }`: write `position = { x = <integer> y = <integer> }` inside the mission block. Coordinates MUST be integers (snap to the 100 px grid), never floats.',
+    '- The JSON also carries a queue-compatibility `data: { title, position }` wrapper; do NOT write a `data = { ... }` block into the mission script.',
     '- conditions: completion intents; use {type: "AND" | "OR" | "NOT", children: [...]} for logical blocks; nodes with complex=true/raw are source-mode fallbacks and must be kept verbatim.',
     '- rewards: {effect, value, params} intents; add_treasury = gold; add_country_modifier uses params.name (English id), params.nameZh, params.duration (pure integer days; 1 year = 365) and optional params.stats (native values); create/update `common/event_modifiers/<name>.txt` + localisation when params.newModifier is true. country_event uses params.id (event id string) and params.days (default 0); never a bare number.',
-    '- localisation: if name/description are not existing keys, derive `<tree prefix>_<node id>.title` and `.desc`, then add them to the mod localisation files (follow the existing language-file style).',
+    '- IF effects use {effect: "if", params: {limit: [condition intents], then: [effect intents]}}; write `if = { limit = { ... } ...then... }`, never a flat effect.',
+    '- localisation: EU4 mission display keys are `<mission_id>_title` and `<mission_id>_desc` (NOT `<id>.title` / `<id>.desc`). Add both keys to the mod localisation files with the Chinese text, UTF-8 BOM, and the current-language file as well.',
+    ...LOCALISATION_PROMPT.split('\n'),
     '',
     '[Output limit] max_tokens = 1000. Return only the changed node block(s) plus the required verification report.',
     '',

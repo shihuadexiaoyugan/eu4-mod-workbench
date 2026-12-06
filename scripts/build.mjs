@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { stripTypeScriptTypes } from 'node:module';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const files = ['lib/ai.ts', 'lib/nl2code.ts', 'lib/batch.ts', 'lib/cultures-data.ts', 'lib/eu4-dictionary.ts', 'lib/ui-locales.ts', 'lib/engine.ts', 'lib/server.ts', 'index.ts'].filter((f) => fs.existsSync(path.join(root, f)));
+const files = ['lib/ai.ts', 'lib/nl2code.ts', 'lib/batch.ts', 'lib/cultures-data.ts', 'lib/eu4-dictionary.ts', 'lib/ui-locales.ts', 'lib/localisation-rules.ts', 'lib/bookmark.ts', 'lib/juij.ts', 'lib/pipeline.ts', 'lib/script-schema.ts', 'lib/mod-schema.ts', 'lib/engine.ts', 'lib/crash-triage.ts', 'lib/server.ts', 'index.ts'].filter((f) => fs.existsSync(path.join(root, f)));
 for (const rel of files) {
   const src = fs.readFileSync(path.join(root, rel), 'utf8');
   const out = stripTypeScriptTypes(src, { mode: 'strip', sourceMap: false });

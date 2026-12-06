@@ -215,12 +215,14 @@ export function apply(ctx: any, config: any = {}): void {
       category: { type: 'string', description: 'all | regular | special（special = fire_only_once 或 major 的 DHE）。', enum: ['all', 'regular', 'special'] },
       tag: { type: 'string', description: '只保留 namespace 含该 Tag 或 trigger 含 tag = TAG 的事件。' },
       activeTagOnly: { type: 'boolean', description: 'true 且未给 tag 时，使用面板当前选中的 Tag。' },
+        only_mod: { type: 'boolean', description: '只返回当前 Mod 目录下的事件，默认 false。' },
     },
     (args) => wb.queryEvents({
       namespace: args.namespace ? String(args.namespace) : undefined,
       category: args.category ? String(args.category) : undefined,
       tag: args.tag ? String(args.tag) : undefined,
       activeTagOnly: args.activeTagOnly === true,
+      onlyMod: args.only_mod === true,
     }),
   );
 
@@ -232,12 +234,14 @@ export function apply(ctx: any, config: any = {}): void {
       category: { type: 'string', description: 'all | regular | special。默认 all。', enum: ['all', 'regular', 'special'] },
       tag: { type: 'string', description: '三字母国家 Tag，例如 BOH。' },
       activeTagOnly: { type: 'boolean', description: '按面板当前选中的 Tag 过滤（tag 为空时生效）。' },
+        only_mod: { type: 'boolean', description: '只返回当前 Mod 目录下的事件，默认 false。' },
     },
     (args) => wb.queryEvents({
       namespace: args.namespace ? String(args.namespace) : undefined,
       category: args.category ? String(args.category) : 'all',
       tag: args.tag ? String(args.tag) : undefined,
       activeTagOnly: args.activeTagOnly === true,
+      onlyMod: args.only_mod === true,
     }),
   );
 
