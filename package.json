@@ -3,7 +3,7 @@
   "version": "0.4.0",
   "private": false,
   "type": "module",
-  "description": "EU4 Mod Workbench for DeepSeek Harness: script-doc facts, silent-failure validation, map/mission/event views, and explicit external-tool probing.",
+  "description": "一个欧陆风云4 Mod 工作台，目标是像文明时代2的剧本编辑器一样方便。",
   "keywords": [
     "deepseek",
     "harness",
